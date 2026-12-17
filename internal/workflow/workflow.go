@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/kuwa72/lead-cli/internal/adapters/git"
 	"github.com/kuwa72/lead-cli/internal/ports"
@@ -38,13 +39,24 @@ type GitRunner interface {
 
 // StartOptions controls one Start call.
 type StartOptions struct {
-	Issue     ports.Issue // resolved issue (number and title)
-	Mode      string      // default implement
-	Branch    string      // "" = issue/<n>-<slug>
-	Part      string
-	Worktree  string // "" = none, "auto" = <repo>/.worktrees/issue-<n>[-<part>]
-	WorkDir   string // repo context (required)
-	AgentMode string // interactive|batch|dangerous
+	Issue      ports.Issue // resolved issue (number and title)
+	Mode       string      // default implement
+	Branch     string      // "" = issue/<n>-<slug>
+	BaseBranch string      // optional remote base (e.g. "main"); empty auto-resolves
+	Part       string
+	Worktree   string // "" = none, "auto" = <repo>/.worktrees/issue-<n>[-<part>]
+	WorkDir    string // repo context (required)
+	AgentMode  string // interactive|batch|dangerous
+}
+
+// BaseBranchGit is optionally implemented by GitRunner so Start can branch
+// newly created issue branches from freshly fetched origin/<base> instead of
+// stale local HEAD.
+type BaseBranchGit interface {
+	Fetch(dir, remote, ref string) error
+	ResolveDefaultBase(dir string) string
+	CreateBranchFrom(dir, branch, startPoint string) error
+	WorktreeAddFrom(repoDir, path, branch, startPoint string) error
 }
 
 // StartResult describes the established workflow.
@@ -82,10 +94,17 @@ func Start(ctx context.Context, g GitRunner, store *state.Store, opts StartOptio
 	if branch == "" {
 		branch = git.BranchName(number, opts.Issue.Title)
 	}
+	bg, startPoint := resolveStartPoint(g, repoRoot, branch, opts.BaseBranch)
 	wantWorktree := opts.Worktree != ""
 	if !wantWorktree {
-		if err := g.CreateBranch(repoRoot, branch); err != nil {
-			return StartResult{}, fmt.Errorf("work #%d: branch %s: %w", number, branch, err)
+		var berr error
+		if bg != nil {
+			berr = bg.CreateBranchFrom(repoRoot, branch, startPoint)
+		} else {
+			berr = g.CreateBranch(repoRoot, branch)
+		}
+		if berr != nil {
+			return StartResult{}, fmt.Errorf("work #%d: branch %s: %w", number, branch, berr)
 		}
 	}
 	worktree := ""
@@ -100,8 +119,14 @@ func Start(ctx context.Context, g GitRunner, store *state.Store, opts StartOptio
 				worktree += "-" + opts.Part
 			}
 		}
-		if err := g.WorktreeAdd(repoRoot, worktree, branch); err != nil {
-			return StartResult{}, fmt.Errorf("work #%d: worktree %s: %w", number, worktree, err)
+		var werr error
+		if bg != nil {
+			werr = bg.WorktreeAddFrom(repoRoot, worktree, branch, startPoint)
+		} else {
+			werr = g.WorktreeAdd(repoRoot, worktree, branch)
+		}
+		if werr != nil {
+			return StartResult{}, fmt.Errorf("work #%d: worktree %s: %w", number, worktree, werr)
 		}
 	}
 
@@ -140,6 +165,9 @@ func Start(ctx context.Context, g GitRunner, store *state.Store, opts StartOptio
 			w.AgentMode = existing.AgentMode
 		}
 		w.Attempts = existing.Attempts
+		w.ConflictAttempts = existing.ConflictAttempts
+		w.ConflictPending = existing.ConflictPending
+		w.LastError = existing.LastError
 		w.PID = existing.PID
 		w.LogPath = existing.LogPath
 	}
@@ -151,4 +179,25 @@ func Start(ctx context.Context, g GitRunner, store *state.Store, opts StartOptio
 		Repository: repo, Mode: mode, RepoRoot: repoRoot,
 		AgentMode: w.AgentMode,
 	}, nil
+}
+
+func resolveStartPoint(g GitRunner, repoRoot, branch, baseBranch string) (BaseBranchGit, string) {
+	bg, ok := g.(BaseBranchGit)
+	if !ok {
+		return nil, ""
+	}
+	if exists, err := g.BranchExists(repoRoot, branch); err == nil && exists {
+		return bg, ""
+	}
+	base := strings.TrimSpace(baseBranch)
+	if base == "" {
+		base = bg.ResolveDefaultBase(repoRoot)
+	}
+	if base == "" {
+		return bg, ""
+	}
+	if err := bg.Fetch(repoRoot, "origin", base); err != nil {
+		return bg, ""
+	}
+	return bg, "origin/" + base
 }

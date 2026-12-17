@@ -143,3 +143,27 @@ func TestRun_ZeroChecksWithoutWorkflows_Merges(t *testing.T) {
 		t.Errorf("Result = %+v, want Merged=true Closed=true", res)
 	}
 }
+
+func TestWaitChecksInDir_ZeroChecksWhenConflictingStopsImmediately(t *testing.T) {
+	dir := t.TempDir()
+	wfDir := filepath.Join(dir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "ci.yml"), []byte("on: pull_request\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := baseFake()
+	fake.Checks = nil
+	fake.PR = ports.PRInfo{Number: 11, State: "OPEN", Mergeable: "CONFLICTING"}
+	fake.Files = []string{"src/main.go"}
+
+	start := time.Now()
+	err := WaitChecksInDir(context.Background(), fake, 11, dir, 5*time.Second, 50*time.Millisecond, time.Sleep)
+	if !errors.Is(err, ErrMergeConflict) {
+		t.Fatalf("WaitChecksInDir on CONFLICTING = %v, want ErrMergeConflict", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("WaitChecksInDir took %v, want immediate stop without full timeout", elapsed)
+	}
+}

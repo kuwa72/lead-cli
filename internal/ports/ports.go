@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -231,4 +232,24 @@ func (e *BinaryNotFoundError) Error() string {
 func IsBinaryNotFound(err error) bool {
 	var target *BinaryNotFoundError
 	return errors.As(err, &target)
+}
+
+// ErrMergeConflict indicates a PR cannot be cleanly merged (GitHub reported
+// CONFLICTING or a clean auto-rebase aborted on text conflicts).
+var ErrMergeConflict = errors.New("merge conflict")
+
+// IsMergeConflictError reports whether err indicates an unresolved merge
+// conflict (either wrapping ErrMergeConflict or carrying GitHub/git conflict markers).
+func IsMergeConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrMergeConflict) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not mergeable") ||
+		strings.Contains(msg, "merge commit cannot be cleanly created") ||
+		strings.Contains(msg, "merge conflict") ||
+		strings.Contains(msg, "is dirty")
 }

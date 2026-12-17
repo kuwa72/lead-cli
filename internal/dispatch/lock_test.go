@@ -1,10 +1,12 @@
 package dispatch
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // issue #262: repository-scoped dispatch lock.
@@ -71,5 +73,58 @@ func TestAcquireLock_StaleFileDoesNotBlock(t *testing.T) {
 	info, held := LockHolder(dir, "o/r")
 	if !held || info.PID != os.Getpid() {
 		t.Errorf("holder after acquire = %+v, held=%v; want current pid", info, held)
+	}
+}
+
+func TestAcquireLandLock_SerializesAndRespectsContext(t *testing.T) {
+	dir := t.TempDir()
+	// Dispatch lock for the same repo must not block the separate land lock.
+	dispLock, err := AcquireLock(dir, "o/r")
+	if err != nil {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+	defer dispLock.Release()
+
+	first, err := AcquireLandLock(context.Background(), dir, "o/r")
+	if err != nil {
+		t.Fatalf("first AcquireLandLock: %v", err)
+	}
+
+	// Cancelled/short context fails cleanly while first holds the lock.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if _, err := AcquireLandLock(shortCtx, dir, "o/r"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("AcquireLandLock under contention = %v, want context.DeadlineExceeded", err)
+	}
+
+	acquired := make(chan *RepoLock, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		l, lerr := AcquireLandLock(context.Background(), dir, "o/r")
+		if lerr != nil {
+			errCh <- lerr
+			return
+		}
+		acquired <- l
+	}()
+
+	select {
+	case l := <-acquired:
+		_ = l.Release()
+		t.Fatal("second AcquireLandLock succeeded before first released")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	if err := first.Release(); err != nil {
+		t.Fatalf("first Release: %v", err)
+	}
+
+	select {
+	case l := <-acquired:
+		_ = l.Release()
+	case err := <-errCh:
+		t.Fatalf("second AcquireLandLock error: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("second AcquireLandLock did not acquire after first released")
 	}
 }

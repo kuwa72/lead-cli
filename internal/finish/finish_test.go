@@ -863,3 +863,132 @@ func TestRun_ConflictingPRAutoRebaseFailureAbortsAndStops(t *testing.T) {
 	}
 }
 
+// conflictRecoverGh wraps FakeGhClient locally for multi-call PrInfo / PrMerge sequences.
+type conflictRecoverGh struct {
+	*testutil.FakeGhClient
+	prSeq       []ports.PRInfo
+	prIdx       int
+	mergeErrSeq []error
+	mergeIdx    int
+	headSeq     []string
+}
+
+func (g *conflictRecoverGh) PrInfo(ctx context.Context, pr int) (ports.PRInfo, error) {
+	g.PRCalls = append(g.PRCalls, pr)
+	if len(g.prSeq) > 0 {
+		idx := g.prIdx
+		if idx >= len(g.prSeq) {
+			idx = len(g.prSeq) - 1
+		}
+		g.prIdx++
+		return g.prSeq[idx], nil
+	}
+	return g.FakeGhClient.PrInfo(ctx, pr)
+}
+
+func (g *conflictRecoverGh) PrMerge(ctx context.Context, pr int, headSHA string) error {
+	g.MergeCalls = append(g.MergeCalls, pr)
+	g.MergeHeads = append(g.MergeHeads, headSHA)
+	if g.mergeIdx < len(g.mergeErrSeq) {
+		err := g.mergeErrSeq[g.mergeIdx]
+		g.mergeIdx++
+		return err
+	}
+	return g.FakeGhClient.MergeErr
+}
+
+func (g *conflictRecoverGh) PrHeadSHA(ctx context.Context, pr int) (string, error) {
+	if g.mergeIdx > 0 && len(g.headSeq) > 0 {
+		idx := g.mergeIdx - 1
+		if idx >= len(g.headSeq) {
+			idx = len(g.headSeq) - 1
+		}
+		return g.headSeq[idx], nil
+	}
+	return g.FakeGhClient.PrHeadSHA(ctx, pr)
+}
+
+func TestPrepareLandingPR_AutoRebasesConflictingAfterUnknownPoll(t *testing.T) {
+	path := t.TempDir() + "/wf.json"
+	wt := t.TempDir()
+	seedWithPR(t, path, state.Workflow{Issue: 3, Branch: "issue/3-x", Worktree: wt})
+	gh := &conflictRecoverGh{
+		FakeGhClient: baseFake(),
+		prSeq: []ports.PRInfo{
+			{Number: 11, State: "OPEN", Mergeable: "UNKNOWN"},
+			{Number: 11, State: "OPEN", Mergeable: "CONFLICTING"},
+		},
+	}
+	rg := &fakeRebaseGit{}
+
+	rebased, err := PrepareLandingPR(context.Background(), gh, &state.Store{Path: path}, 3, 11, Options{
+		Git: rg, Sleep: noSleep,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLandingPR: %v", err)
+	}
+	if !rebased {
+		t.Errorf("rebased = false, want true")
+	}
+	if len(rg.rebased) != 1 || len(rg.forcePushed) != 1 {
+		t.Errorf("expected rebase + force-push, got rebased=%v pushed=%v", rg.rebased, rg.forcePushed)
+	}
+}
+
+func TestPrepareLandingPR_RealConflictReturnsErrMergeConflict(t *testing.T) {
+	path := t.TempDir() + "/wf.json"
+	wt := t.TempDir()
+	seedWithPR(t, path, state.Workflow{Issue: 3, Branch: "issue/3-x", Worktree: wt})
+	gh := baseFake()
+	gh.PR = ports.PRInfo{Number: 11, State: "OPEN", Mergeable: "CONFLICTING"}
+	rg := &fakeRebaseGit{rebaseErr: errors.New("CONFLICT (content): Merge conflict in lib/app.ex")}
+
+	rebased, err := PrepareLandingPR(context.Background(), gh, &state.Store{Path: path}, 3, 11, Options{
+		Git: rg, Sleep: noSleep,
+	})
+	if rebased {
+		t.Error("rebased = true on failed rebase, want false")
+	}
+	if !errors.Is(err, ErrMergeConflict) {
+		t.Fatalf("PrepareLandingPR = %v, want ErrMergeConflict", err)
+	}
+	if len(rg.aborted) != 1 {
+		t.Errorf("aborted = %v, want 1 abort", rg.aborted)
+	}
+}
+
+func TestRun_PrMergeConflictTriggersAutoRebaseAndRetriesOnce(t *testing.T) {
+	path := t.TempDir() + "/wf.json"
+	wt := t.TempDir()
+	seedWithPR(t, path, state.Workflow{Branch: "issue/36-x", Worktree: wt})
+	gh := &conflictRecoverGh{
+		FakeGhClient: baseFake(),
+		prSeq: []ports.PRInfo{
+			{Number: 7, State: "OPEN", Mergeable: "MERGEABLE"},
+			{Number: 7, State: "OPEN", Mergeable: "CONFLICTING"},
+		},
+		mergeErrSeq: []error{
+			errors.New("gh pr merge 7: exit status 1: Pull request o/r#7 is not mergeable: the merge commit cannot be cleanly created"),
+			nil,
+		},
+		headSeq: []string{"rebasedsha1234567890abcdef1234567890abcd"},
+	}
+	rg := &fakeRebaseGit{}
+
+	res, err := Run(context.Background(), gh, &state.Store{Path: path}, 36, Options{
+		PR: 7, Merge: true, Close: true, Timeout: time.Minute, Sleep: noSleep, Git: rg,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v, want mid-flight merge conflict recovery", err)
+	}
+	if !res.Merged || !res.Closed {
+		t.Errorf("Result = %+v, want Merged and Closed after auto-rebase", res)
+	}
+	if len(rg.rebased) != 1 || len(rg.forcePushed) != 1 {
+		t.Errorf("expected rebase+push recovery, got rebased=%v pushed=%v", rg.rebased, rg.forcePushed)
+	}
+	if len(gh.MergeCalls) != 2 {
+		t.Errorf("MergeCalls = %v, want 2 attempts (initial conflict + post-rebase success)", gh.MergeCalls)
+	}
+}
+

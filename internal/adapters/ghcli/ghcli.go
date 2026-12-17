@@ -150,10 +150,16 @@ func (c *Client) View(ctx context.Context, number int) (ports.Issue, error) {
 }
 
 // PrChecks runs `gh pr checks <pr> --json bucket,name,state`.
+// When GitHub reports no check suites yet ("no checks reported", e.g. right
+// after a push or when a PR is CONFLICTING), an empty slice is returned so
+// WaitChecks decides whether workflows require waiting or fail fast on conflict.
 func (c *Client) PrChecks(ctx context.Context, pr int) ([]ports.PRCheck, error) {
 	out, err := c.run(ctx, "pr", "checks", strconv.Itoa(pr),
 		"--json", "bucket,name,state")
 	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no checks reported") {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var raw []struct {

@@ -370,8 +370,10 @@ func Resume(ctx context.Context, g GitRunner, store *state.Store, gh ports.GhCli
 		MergePolicy:  candidate.MergePolicy,
 		PolicyReason: candidate.PolicyReason,
 		AgentMode:    candidate.AgentMode,
-		Agent:        candidate.Agent,
-		Attempts:     0,
+		Agent:            candidate.Agent,
+		Attempts:         0,
+		ConflictAttempts: 0,
+		ConflictPending:  false,
 	}
 
 	if opts.Repair {

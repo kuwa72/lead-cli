@@ -45,10 +45,11 @@ import (
 
 // Defaults (RFC §7, §13: label names are fixed for now).
 const (
-	DefaultParallel     = 2
-	DefaultMaxAttempts  = 3
-	DefaultReadyLabel   = "ready"
-	DefaultBlockedLabel = "blocked"
+	DefaultParallel            = 2
+	DefaultMaxAttempts         = 3
+	DefaultMaxConflictAttempts = 2
+	DefaultReadyLabel          = "ready"
+	DefaultBlockedLabel        = "blocked"
 	// DefaultStuckAfter treats an agent with no log output this long as
 	// failed (issue #186). Silent stretches cover legitimate CI waits,
 	// so the default is generous. Shared with `lead say` via
@@ -64,10 +65,11 @@ type Options struct {
 	Agent          string   // headless implementation agent (agents.impl)
 	FallbackAgents []string // fallback agents when primary hits quota/rate limit (issue #310)
 	AgentMode      string   // headless dispatch mode (batch or dangerous; default batch)
-	ReadyLabel     string
-	BlockedLabel   string
-	MaxAttempts    int
-	LogDir         string // agent stdout/stderr files; required
+	ReadyLabel          string
+	BlockedLabel        string
+	MaxAttempts         int
+	MaxConflictAttempts int
+	LogDir              string // agent stdout/stderr files; required
 	WorkDir        string // repository context for workflow.Start; required
 	// StuckAfter treats a running agent with no log output this long as
 	// failed (issue #186). Zero means DefaultStuckAfter; negative
@@ -88,6 +90,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.MaxAttempts <= 0 {
 		o.MaxAttempts = DefaultMaxAttempts
+	}
+	if o.MaxConflictAttempts <= 0 {
+		o.MaxConflictAttempts = DefaultMaxConflictAttempts
 	}
 	if o.ReadyLabel == "" {
 		o.ReadyLabel = DefaultReadyLabel
@@ -311,7 +316,9 @@ func (d *Dispatcher) Once(ctx context.Context) (Report, error) {
 			return Report{}, fmt.Errorf("dispatch: %w", err)
 		}
 		if ok && w.Status == state.StatusBlocked {
-			continue // local blocked state wins until a human re-readies it
+			if !d.reopenIfReadiedOnGitHub(ctx, s.Number, opts) {
+				continue // local blocked state wins until a human re-readies it
+			}
 		}
 		picks = append(picks, s.Number)
 	}
@@ -843,6 +850,7 @@ func (d *Dispatcher) evaluate(ctx context.Context, opts Options, number int, rep
 
 	after, viewErr := d.Gh.View(ctx, number)
 	landCause := ""
+	ranLand := false
 	if viewErr == nil && !strings.EqualFold(after.State, "CLOSED") && d.Land != nil && waitErr == nil {
 		d.mu.Lock()
 		w, ok, werr := d.Store.Get(number, "")
@@ -860,6 +868,7 @@ func (d *Dispatcher) evaluate(ctx context.Context, opts Options, number int, rep
 			case pr == 0:
 				landCause = "no open PR for branch " + w.Branch
 			default:
+				ranLand = true
 				if lerr := d.Land(ctx, number, pr); lerr != nil {
 					waitErr = fmt.Errorf("land: %w", lerr)
 				}
@@ -896,9 +905,37 @@ func (d *Dispatcher) evaluate(ctx context.Context, opts Options, number int, rep
 	}
 	res.Err = fmt.Errorf("#%d: %s", number, cause)
 
+	if ranLand && ports.IsMergeConflictError(waitErr) {
+		var conflictAttempts int
+		if err := d.update(number, func(w *state.Workflow) {
+			w.ConflictAttempts++
+			w.ConflictPending = true
+			w.PID = 0
+			w.LastError = cause
+			conflictAttempts = w.ConflictAttempts
+		}); err != nil {
+			res.Outcome, res.Err = OutcomeError, err
+			return res
+		}
+		if conflictAttempts <= opts.MaxConflictAttempts {
+			res.Outcome = OutcomeRetry
+			return res
+		}
+		_ = d.update(number, func(w *state.Workflow) {
+			w.ConflictPending = false
+		})
+		if err := d.block(ctx, opts, number, conflictAttempts, cause, logPath, worktree); err != nil {
+			res.Outcome, res.Err = OutcomeError, err
+			return res
+		}
+		res.Outcome = OutcomeBlocked
+		return res
+	}
+
 	var attempts int
 	if err := d.update(number, func(w *state.Workflow) {
 		w.Attempts++
+		w.ConflictPending = false
 		w.PID = 0
 		w.LastError = cause
 		attempts = w.Attempts
@@ -949,6 +986,28 @@ func (d *Dispatcher) block(ctx context.Context, opts Options, number, attempts i
 		return fmt.Errorf("#%d: comment: %w", number, err)
 	}
 	return d.update(number, func(w *state.Workflow) { w.Status = state.StatusBlocked })
+}
+
+func (d *Dispatcher) reopenIfReadiedOnGitHub(ctx context.Context, number int, opts Options) bool {
+	if d.Gh == nil {
+		return false
+	}
+	iss, err := d.Gh.View(ctx, number)
+	if err != nil {
+		return false
+	}
+	if !slices.Contains(iss.Labels, opts.ReadyLabel) || slices.Contains(iss.Labels, opts.BlockedLabel) {
+		return false
+	}
+	_ = d.update(number, func(w *state.Workflow) {
+		w.Status = state.StatusInProgress
+		w.Attempts = 0
+		w.ConflictAttempts = 0
+		w.ConflictPending = false
+		w.LastError = ""
+		w.PID = 0
+	})
+	return true
 }
 
 // indentExcerpt renders a log tail as an indented markdown block so fences
@@ -1080,8 +1139,12 @@ AGENTS.md、.claude/、.devin/ などプロジェクト規約ファイルは、�
 }
 
 // buildPromptForRun appends retry context (previous failure cause and human/review
-// comments) on subsequent attempts (issue #309).
+// comments) on subsequent attempts (issue #309), or emits a dedicated conflict
+// resolution prompt when the PR failed landing due to merge conflicts.
 func (d *Dispatcher) buildPromptForRun(ctx context.Context, iss ports.Issue, prev state.Workflow, hadPrev bool) string {
+	if hadPrev && prev.ConflictPending {
+		return d.buildConflictPrompt(ctx, iss, prev)
+	}
 	base := BuildPrompt(iss)
 	if !hadPrev || (prev.Attempts == 0 && prev.LastError == "") {
 		return base
@@ -1115,6 +1178,60 @@ func sanitizeFeedback(s string) string {
 		"SCENARIOS", "scenarios-score",
 	)
 	return r.Replace(s)
+}
+
+func (d *Dispatcher) buildConflictPrompt(ctx context.Context, iss ports.Issue, prev state.Workflow) string {
+	pr := 0
+	if d.Gh != nil && prev.Branch != "" {
+		if n, err := d.Gh.PrNumberForBranch(ctx, prev.Branch); err == nil && n > 0 {
+			pr = n
+		}
+	}
+	if pr == 0 && len(prev.PullRequests) > 0 {
+		pr = prev.PullRequests[len(prev.PullRequests)-1].Number
+	}
+	base := "main"
+	if prev.Worktree != "" {
+		if resolver, ok := d.Git.(interface{ ResolveDefaultBase(string) string }); ok {
+			if b := resolver.ResolveDefaultBase(prev.Worktree); b != "" {
+				base = b
+			}
+		}
+	}
+	prLabel := "open PR"
+	if pr > 0 {
+		prLabel = fmt.Sprintf("PR #%d", pr)
+	}
+	branch := prev.Branch
+	if branch == "" {
+		branch = "HEAD"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Issue #%d: %s\n", iss.Number, iss.Title)
+	if body := strings.TrimSpace(iss.Body); body != "" {
+		b.WriteString("\n" + body + "\n")
+	}
+	fmt.Fprintf(&b, `
+---
+## コンフリクト解消指示（lead dispatch: リベース復旧 %d 回目）
+
+%s（ブランチ: %s）はベースブランチ %s とマージコンフリクトしているため、現在の worktree でクリーンにリベースしてコンフリクトを解消してください。
+
+- 失敗状況: %s
+
+### 実行手順
+1. ベースブランチを取得してリベースを開始する:
+   - git fetch origin %s
+   - git rebase origin/%s
+2. 衝突したファイルを確認（git status）し、上流 origin/%s に先にマージされた他 Issue の変更（新しいモジュール、設定、テスト、登録処理など）を削除・上書きせず、この Issue #%d の機能・受入条件も両立する形で丁寧に統合する。
+3. 解消後に git add <解消ファイル> && git rebase --continue でリベースを完了させる。
+4. リベース後のコードでプロジェクトのテストを実行し、全テストがパスすることを確認する。
+5. git push --force-with-lease origin %s で既存の %s を更新する（新しい PR は作らない・マージや Issue クローズもしない）。
+
+AGENTS.md、.claude/、.devin/ などプロジェクト規約ファイルは、この Issue で明示されていない限り編集しない。
+`, prev.ConflictAttempts, prLabel, branch, base, sanitizeFeedback(prev.LastError), base, base, base, iss.Number, branch, prLabel)
+	return b.String()
 }
 
 // ExecLauncher runs the agent binary as a child process. Output is

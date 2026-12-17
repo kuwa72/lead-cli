@@ -41,6 +41,7 @@ import (
 	"github.com/kuwa72/lead-cli/internal/issuecheck"
 	"github.com/kuwa72/lead-cli/internal/landing"
 	"github.com/kuwa72/lead-cli/internal/ledger"
+	"github.com/kuwa72/lead-cli/internal/logtail"
 	"github.com/kuwa72/lead-cli/internal/notify"
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/projinit"
@@ -1698,6 +1699,9 @@ func landRunner(cwd, logDir string) func(context.Context, int, int) error {
 		c.Dir = cwd
 		c.Stdout, c.Stderr = f, f
 		if err := c.Run(); err != nil {
+			if tail := strings.TrimSpace(logtail.Tail(logPath, 20, 1024)); tail != "" {
+				return fmt.Errorf("land failed (log: %s): %w: %s", logPath, err, tail)
+			}
 			return fmt.Errorf("land failed (log: %s): %w", logPath, err)
 		}
 		return nil
@@ -2678,7 +2682,17 @@ func runLand(cmd *cobra.Command, deps Deps, raw string) error {
 			return fmt.Errorf("land: %w", err)
 		}
 	}
+	workDir, err := deps.workDir()
+	if err != nil {
+		return fmt.Errorf("land: working directory: %w", err)
+	}
 	stateDir := filepath.Dir(deps.stateFile())
+	landLock, err := dispatch.AcquireLandLock(cmd.Context(), stateDir, deps.dispatchRepoKey(workDir))
+	if err != nil {
+		return fmt.Errorf("land: lock: %w", err)
+	}
+	defer func() { _ = landLock.Release() }()
+
 	defer func() { _ = landing.Clear(stateDir, issue) }()
 	landingStart := time.Now()
 	writeLanding := func(stage string) {
@@ -2687,10 +2701,6 @@ func runLand(cmd *cobra.Command, deps Deps, raw string) error {
 		})
 	}
 	writeLanding(landing.StageCI)
-	workDir, err := deps.workDir()
-	if err != nil {
-		return fmt.Errorf("land: working directory: %w", err)
-	}
 	run := func(args ...string) error {
 		c := exec.CommandContext(cmd.Context(), bin, args...)
 		c.Dir = workDir
@@ -2703,8 +2713,23 @@ func runLand(cmd *cobra.Command, deps Deps, raw string) error {
 	// Review reads the CI result; wait for it before asking for a verdict.
 	// Tests use a fake lead binary and set LEAD_TEST_SKIP_LAND_CI.
 	if os.Getenv("LEAD_TEST_SKIP_LAND_CI") == "" {
+		store := &state.Store{Path: deps.stateFile()}
+		pmGit, _ := deps.gitRunner().(finish.PostMergeGit)
+		prepOpts := finish.Options{Git: pmGit, WorkDir: workDir}
+		if _, err := finish.PrepareLandingPR(cmd.Context(), deps.gh(), store, issue, pr, prepOpts); err != nil {
+			return fmt.Errorf("land: prepare: %w", err)
+		}
 		if err := finish.WaitChecksInDir(cmd.Context(), deps.gh(), pr, workDir, finish.DefaultTimeout, finish.DefaultPollInterval, nil); err != nil {
-			return fmt.Errorf("land: CI: %w", err)
+			if errors.Is(err, finish.ErrMergeConflict) {
+				if _, rerr := finish.PrepareLandingPR(cmd.Context(), deps.gh(), store, issue, pr, prepOpts); rerr != nil {
+					return fmt.Errorf("land: prepare: %w", rerr)
+				}
+				if cerr := finish.WaitChecksInDir(cmd.Context(), deps.gh(), pr, workDir, finish.DefaultTimeout, finish.DefaultPollInterval, nil); cerr != nil {
+					return fmt.Errorf("land: CI: %w", cerr)
+				}
+			} else {
+				return fmt.Errorf("land: CI: %w", err)
+			}
 		}
 	}
 	writeLanding(landing.StageReview)

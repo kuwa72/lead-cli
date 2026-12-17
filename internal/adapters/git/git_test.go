@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/testutil"
@@ -278,5 +279,155 @@ func TestCheckoutBranchAndListBranches(t *testing.T) {
 
 	if err := r.CheckoutBranch(repo, "branch-a"); err != nil {
 		t.Fatalf("CheckoutBranch: %v", err)
+	}
+}
+
+func TestResolveDefaultBaseAndBranchFromOrigin(t *testing.T) {
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+			"GIT_CONFIG_NOSYSTEM=1", "HOME="+t.TempDir(),
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git -C %s %v: %v\n%s", dir, args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	runGit(".", "init", "--bare", "-b", "main", bare)
+
+	repo := initRepo(t)
+	runGit(repo, "remote", "add", "origin", bare)
+	runGit(repo, "push", "-u", "origin", "main")
+	staleSHA := runGit(repo, "rev-parse", "HEAD")
+
+	// Simulate another PR merging to origin/main while repo's local main stays stale.
+	other := filepath.Join(t.TempDir(), "other")
+	runGit(".", "clone", "-q", bare, other)
+	if err := os.WriteFile(filepath.Join(other, "upstream.txt"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(other, "add", ".")
+	runGit(other, "commit", "-m", "upstream commit")
+	runGit(other, "push", "origin", "main")
+	upstreamSHA := runGit(other, "rev-parse", "HEAD")
+
+	r := New()
+	if got := r.ResolveDefaultBase(repo); got != "main" {
+		t.Fatalf("ResolveDefaultBase = %q, want main", got)
+	}
+	if err := r.Fetch(repo, "origin", "main"); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+
+	wt := filepath.Join(t.TempDir(), "wt-issue-1")
+	if err := r.WorktreeAddFrom(repo, wt, "issue/1-a", "origin/main"); err != nil {
+		t.Fatalf("WorktreeAddFrom: %v", err)
+	}
+	gotWT, err := r.HeadSHA(wt)
+	if err != nil || gotWT != upstreamSHA || gotWT == staleSHA {
+		t.Errorf("worktree HEAD = %q (err=%v), want upstream %q (stale=%q)", gotWT, err, upstreamSHA, staleSHA)
+	}
+
+	if err := r.CreateBranchFrom(repo, "issue/2-b", "origin/main"); err != nil {
+		t.Fatalf("CreateBranchFrom: %v", err)
+	}
+	gotBr, err := r.HeadSHA(repo)
+	if err != nil || gotBr != upstreamSHA {
+		t.Errorf("branch HEAD = %q (err=%v), want upstream %q", gotBr, err, upstreamSHA)
+	}
+}
+
+func TestRunSetsNonInteractiveSSHEnvWhenUnset(t *testing.T) {
+	binDir := t.TempDir()
+	envLog := filepath.Join(t.TempDir(), "env.log")
+	dummyGit := filepath.Join(binDir, "git")
+	script := "#!/bin/sh\nprintf 'GIT_TERMINAL_PROMPT=%s\\nGIT_SSH_COMMAND=%s\\n' \"$GIT_TERMINAL_PROMPT\" \"$GIT_SSH_COMMAND\" > " + envLog + "\n"
+	if err := os.WriteFile(dummyGit, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GIT_TERMINAL_PROMPT", "1")
+	t.Setenv("GIT_SSH_COMMAND", "")
+
+	r := &Runner{Bin: dummyGit}
+	if err := r.Fetch(t.TempDir(), "origin", "main"); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	gotBytes, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+	if !strings.Contains(got, "GIT_TERMINAL_PROMPT=0\n") {
+		t.Errorf("env missing GIT_TERMINAL_PROMPT=0:\n%s", got)
+	}
+	if !strings.Contains(got, "BatchMode=yes") {
+		t.Errorf("GIT_SSH_COMMAND missing BatchMode=yes:\n%s", got)
+	}
+	if !strings.Contains(got, "ConnectTimeout=10") {
+		t.Errorf("GIT_SSH_COMMAND missing ConnectTimeout=10:\n%s", got)
+	}
+}
+
+func TestRunPreservesExistingGitSSHCommand(t *testing.T) {
+	binDir := t.TempDir()
+	envLog := filepath.Join(t.TempDir(), "env.log")
+	dummyGit := filepath.Join(binDir, "git")
+	script := "#!/bin/sh\nprintf 'GIT_SSH_COMMAND=%s\\n' \"$GIT_SSH_COMMAND\" > " + envLog + "\n"
+	if err := os.WriteFile(dummyGit, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const customSSH = "ssh -i /tmp/custom-key -o IdentitiesOnly=yes"
+	t.Setenv("GIT_SSH_COMMAND", customSSH)
+
+	r := &Runner{Bin: dummyGit}
+	if err := r.Fetch(t.TempDir(), "origin", "main"); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	gotBytes, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(gotBytes)); got != "GIT_SSH_COMMAND="+customSSH {
+		t.Errorf("got %q, want %q", got, "GIT_SSH_COMMAND="+customSSH)
+	}
+}
+
+func TestFetchTimesOutOnUnresponsiveRemote(t *testing.T) {
+	repo := initRepo(t)
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("remote", "add", "origin", "ssh://git@127.0.0.1:1/acme/widgets.git")
+
+	// Simulate an ssh transport that hangs when not timed out.
+	hangSSH := filepath.Join(t.TempDir(), "hang-ssh.sh")
+	if err := os.WriteFile(hangSSH, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_SSH_COMMAND", hangSSH)
+
+	r := &Runner{FetchTimeout: 150 * time.Millisecond}
+	start := time.Now()
+	err := r.Fetch(repo, "origin", "main")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("Fetch on hanging remote succeeded, want timeout error")
+	}
+	if elapsed < 140*time.Millisecond || elapsed >= 2*time.Second {
+		t.Errorf("Fetch took %v, want timeout around 150ms (<2s)", elapsed)
 	}
 }
