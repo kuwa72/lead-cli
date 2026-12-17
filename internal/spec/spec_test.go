@@ -738,6 +738,55 @@ func TestExecRunner_StallBeatsExitError(t *testing.T) {
 	}
 }
 
+func TestExecRunner_QuotaErrorFailsOverToFallbackAgent(t *testing.T) {
+	claudeLog := testutil.InstallDummy(t, "claude", `echo "Error: 429 Too Many Requests - rate limit exceeded" >&2; exit 1`)
+	codexLog := testutil.InstallDummy(t, "codex", `echo '[{"title":"t","body":"b"}]'`)
+	r := &ExecRunner{Fallbacks: []string{"codex"}}
+	logPath := filepath.Join(t.TempDir(), "say.log")
+	out, err := r.Run(context.Background(), t.TempDir(), []string{"claude", "-p", "--dangerously-skip-permissions", "my prompt"}, logPath)
+	if err != nil {
+		t.Fatalf("Run failed after fallback: %v", err)
+	}
+	if strings.TrimSpace(string(out)) != `[{"title":"t","body":"b"}]` {
+		t.Errorf("stdout = %q, want codex output", out)
+	}
+	if len(testutil.LogLines(t, claudeLog)) == 0 {
+		t.Error("expected primary claude to be invoked")
+	}
+	gotCodex := testutil.LogLines(t, codexLog)
+	wantCodex := []string{"<exec>", "<--dangerously-bypass-approvals-and-sandbox>", "<my prompt>"}
+	if !reflect.DeepEqual(gotCodex, wantCodex) {
+		t.Errorf("codex argv = %q, want %q", gotCodex, wantCodex)
+	}
+}
+
+func TestExecRunner_NonQuotaErrorDoesNotFallback(t *testing.T) {
+	testutil.InstallDummy(t, "claude", `echo "unexpected syntax error" >&2; exit 1`)
+	codexLog := testutil.InstallDummy(t, "codex", `echo ok`)
+	r := &ExecRunner{Fallbacks: []string{"codex"}}
+	_, err := r.Run(context.Background(), t.TempDir(), []string{"claude", "-p", "prompt"}, filepath.Join(t.TempDir(), "say.log"))
+	if err == nil {
+		t.Fatal("expected error when primary fails with non-quota error")
+	}
+	if _, statErr := os.Stat(codexLog); statErr == nil {
+		t.Errorf("codex should not have been called on non-quota error")
+	}
+}
+
+func TestExecRunner_ChainedFallbackIgnoresStale429FromPriorAttempt(t *testing.T) {
+	testutil.InstallDummy(t, "claude", `echo "429 Too Many Requests" >&2; exit 1`)
+	testutil.InstallDummy(t, "codex", `echo "invalid flag" >&2; exit 2`)
+	geminiLog := testutil.InstallDummy(t, "gemini", `echo ok`)
+	r := &ExecRunner{Fallbacks: []string{"codex", "gemini"}}
+	_, err := r.Run(context.Background(), t.TempDir(), []string{"claude", "-p", "prompt"}, filepath.Join(t.TempDir(), "say.log"))
+	if err == nil || !strings.Contains(err.Error(), "exit status 2") {
+		t.Fatalf("err = %v, want exit status 2 from codex", err)
+	}
+	if _, statErr := os.Stat(geminiLog); statErr == nil {
+		t.Errorf("gemini should not have been called when codex failed with non-quota error")
+	}
+}
+
 // issue #216: while the spec agent runs, `say` periodically reports the
 // elapsed time and the time since the last log write (watchdog's
 // last-activity: log mtime, else launch time). Non-TTY Out gets one line

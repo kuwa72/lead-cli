@@ -253,3 +253,34 @@ func (l *Launcher) LaunchForMode(ctx context.Context, agentName, prompt, mode st
 	}
 	return nil
 }
+
+// IsQuotaError reports whether an agent exit error or log tail indicates an
+// API rate limit, quota exhaustion, or service overload (issue #310, #337).
+func IsQuotaError(waitErr error, logExcerpt string) bool {
+	combined := strings.ToLower(logExcerpt)
+	if waitErr != nil {
+		combined += "\n" + strings.ToLower(waitErr.Error())
+	}
+	for _, kw := range []string{
+		"rate limit",
+		"rate_limit",
+		"ratelimit",
+		"quota exceeded",
+		"quota_exceeded",
+		"exceeded your current quota",
+		"insufficient_quota",
+		"usage limit",
+		"too many requests",
+		"resource_exhausted",
+		"overloaded_error",
+		"429 ",
+		" 429",
+		"http 429",
+		"status 429",
+	} {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return false
+}

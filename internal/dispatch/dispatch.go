@@ -127,32 +127,7 @@ func (o Options) agentChain() []string {
 // IsQuotaError reports whether an agent exit error or log tail indicates an
 // API rate limit, quota exhaustion, or service overload (issue #310).
 func IsQuotaError(waitErr error, logExcerpt string) bool {
-	combined := strings.ToLower(logExcerpt)
-	if waitErr != nil {
-		combined += "\n" + strings.ToLower(waitErr.Error())
-	}
-	for _, kw := range []string{
-		"rate limit",
-		"rate_limit",
-		"ratelimit",
-		"quota exceeded",
-		"quota_exceeded",
-		"exceeded your current quota",
-		"insufficient_quota",
-		"usage limit",
-		"too many requests",
-		"resource_exhausted",
-		"overloaded_error",
-		"429 ",
-		" 429",
-		"http 429",
-		"status 429",
-	} {
-		if strings.Contains(combined, kw) {
-			return true
-		}
-	}
-	return false
+	return agent.IsQuotaError(waitErr, logExcerpt)
 }
 
 // Process is a started agent.
@@ -770,9 +745,20 @@ func (d *Dispatcher) runOne(ctx context.Context, opts Options, number int) (res 
 	}
 	res.Worktree = start.Worktree
 
-	prompt := d.buildPromptForRun(ctx, iss, prevWf, hadPrev)
+	prompt := d.buildPromptForRun(ctx, iss, prevWf, hadPrev, start.Worktree, start.Branch)
 	if opts.LogDir != "" {
 		_ = os.MkdirAll(opts.LogDir, 0o755)
+	}
+	launcher := d.Launcher
+	if el, ok := launcher.(*ExecLauncher); ok {
+		cp := *el
+		if cp.StuckAfter == 0 {
+			cp.StuckAfter = opts.StuckAfter
+		}
+		if cp.MaxRuntime == 0 {
+			cp.MaxRuntime = opts.MaxRuntime
+		}
+		launcher = &cp
 	}
 	agents := opts.agentChain()
 	var logPath string
@@ -787,7 +773,7 @@ func (d *Dispatcher) runOne(ctx context.Context, opts Options, number int) (res 
 		logPath = filepath.Join(opts.LogDir, fmt.Sprintf("issue-%d-%s.log", number, time.Now().UTC().Format("20060102T150405Z")))
 		res.LogPath = logPath
 
-		proc, err := d.Launcher.Start(ctx, start.Worktree, argv, logPath)
+		proc, err := launcher.Start(ctx, start.Worktree, argv, logPath)
 		if err != nil {
 			res.Outcome, res.Err = OutcomeError, fmt.Errorf("#%d: launch %s: %w", number, curAgent, err)
 			return res
@@ -1138,36 +1124,165 @@ AGENTS.md、.claude/、.devin/ などプロジェクト規約ファイルは、�
 	return b.String()
 }
 
-// buildPromptForRun appends retry context (previous failure cause and human/review
-// comments) on subsequent attempts (issue #309), or emits a dedicated conflict
-// resolution prompt when the PR failed landing due to merge conflicts.
-func (d *Dispatcher) buildPromptForRun(ctx context.Context, iss ports.Issue, prev state.Workflow, hadPrev bool) string {
+const (
+	maxHandoffErrorChars     = 1000
+	maxLogSummaryChars       = 1200
+	maxPRCommentChars        = 1000
+	maxPRCommentsTotalChars  = 3000
+	maxDiffStatChars         = 1500
+	maxHandoffCommentsCount  = 5
+)
+
+// buildPromptForRun appends structured handoff context (previous failure cause,
+// log error summary, PR review comments, git diff --stat, and issue comments)
+// on retries or when an open PR already exists (issues #309, #337), or emits
+// a dedicated conflict resolution prompt when landing hit a merge conflict.
+func (d *Dispatcher) buildPromptForRun(ctx context.Context, iss ports.Issue, prev state.Workflow, hadPrev bool, startWorktree, startBranch string) string {
 	if hadPrev && prev.ConflictPending {
 		return d.buildConflictPrompt(ctx, iss, prev)
 	}
 	base := BuildPrompt(iss)
-	if !hadPrev || (prev.Attempts == 0 && prev.LastError == "") {
+
+	worktree := prev.Worktree
+	if worktree == "" {
+		worktree = startWorktree
+	}
+	branch := prev.Branch
+	if branch == "" {
+		branch = startBranch
+	}
+	if branch == "" && iss.Number > 0 && iss.Title != "" {
+		branch = git.BranchName(iss.Number, iss.Title)
+	}
+
+	pr := d.lookupOpenPR(ctx, prev, branch)
+	isRetry := hadPrev && (prev.Attempts > 0 || prev.LastError != "")
+	if !isRetry && pr == 0 {
 		return base
 	}
+
+	attemptNo := prev.Attempts + 1
+	if !hadPrev {
+		attemptNo = 1
+	}
+
 	var fb strings.Builder
-	fmt.Fprintf(&fb, "\n---\n## 前回試行の失敗理由・フィードバック（試行 %d 回目）\n", prev.Attempts+1)
+	fmt.Fprintf(&fb, "\n---\n## 前回試行からの構造化引継ぎ（試行 %d 回目）\n", attemptNo)
 	fb.WriteString("\n- 再発防止原則: 表面的な対症療法にとどめず、なぜ前回失敗したかを設計（状態の単一情報源・不変条件）・実装（境界条件）・確認（なぜ既存テストが見逃したか）の3レイヤーで分析し、同種の問題が再発しないテストを追加してから修正すること。\n")
 	if prev.LastError != "" {
-		fmt.Fprintf(&fb, "\n- 前回の失敗理由: %s\n", sanitizeFeedback(prev.LastError))
+		fmt.Fprintf(&fb, "\n### 直近の失敗理由\n- %s\n", truncateRunes(sanitizeFeedback(prev.LastError), maxHandoffErrorChars))
+	}
+	if summary := summarizeLogErrors(prev.LogPath); summary != "" {
+		fmt.Fprintf(&fb, "\n### ログ末尾エラー要約\n%s\n", indentExcerpt(sanitizeFeedback(summary)))
+	}
+	if pr > 0 && d.Gh != nil {
+		if prComments, err := d.Gh.PrComments(ctx, pr); err == nil && len(prComments) > 0 {
+			fmt.Fprintf(&fb, "\n### PR #%d レビュー所見・コメント\n", pr)
+			start := max(0, len(prComments)-maxHandoffCommentsCount)
+			remaining := maxPRCommentsTotalChars
+			for _, c := range prComments[start:] {
+				if remaining <= 0 {
+					break
+				}
+				body := truncateRunes(sanitizeFeedback(strings.TrimSpace(c.Body)), min(maxPRCommentChars, remaining))
+				if body == "" {
+					continue
+				}
+				fmt.Fprintf(&fb, "- @%s: %s\n", c.Author, body)
+				remaining -= len([]rune(body))
+			}
+		}
+	}
+	if stat := d.worktreeDiffStat(worktree); stat != "" {
+		fmt.Fprintf(&fb, "\n### 変更済みファイル (git diff --stat)\n%s\n", indentExcerpt(truncateRunes(stat, maxDiffStatChars)))
 	}
 	if d.Gh != nil {
 		if comments, err := d.Gh.IssueComments(ctx, iss.Number); err == nil && len(comments) > 0 {
 			fb.WriteString("\n### Issue コメント\n")
-			start := 0
-			if len(comments) > 5 {
-				start = len(comments) - 5
-			}
+			start := max(0, len(comments)-maxHandoffCommentsCount)
 			for _, c := range comments[start:] {
-				fmt.Fprintf(&fb, "- @%s: %s\n", c.Author, sanitizeFeedback(strings.TrimSpace(c.Body)))
+				body := truncateRunes(sanitizeFeedback(strings.TrimSpace(c.Body)), maxPRCommentChars)
+				if body == "" {
+					continue
+				}
+				fmt.Fprintf(&fb, "- @%s: %s\n", c.Author, body)
 			}
 		}
 	}
 	return base + fb.String()
+}
+
+func (d *Dispatcher) lookupOpenPR(ctx context.Context, prev state.Workflow, branch string) int {
+	if d.Gh != nil && branch != "" {
+		if n, err := d.Gh.PrNumberForBranch(ctx, branch); err == nil && n > 0 {
+			return n
+		}
+	}
+	if len(prev.PullRequests) > 0 {
+		return prev.PullRequests[len(prev.PullRequests)-1].Number
+	}
+	return 0
+}
+
+func (d *Dispatcher) worktreeDiffStat(worktree string) string {
+	if worktree == "" {
+		return ""
+	}
+	base := ""
+	if resolver, ok := d.Git.(interface{ ResolveDefaultBase(string) string }); ok {
+		base = resolver.ResolveDefaultBase(worktree)
+	}
+	if dg, ok := d.Git.(interface{ DiffStat(dir, base string) (string, error) }); ok {
+		if out, err := dg.DiffStat(worktree, base); err == nil {
+			return strings.TrimSpace(out)
+		}
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(worktree, ".git")); err == nil {
+		if out, err := git.New().DiffStat(worktree, base); err == nil {
+			return strings.TrimSpace(out)
+		}
+	}
+	return ""
+}
+
+func summarizeLogErrors(logPath string) string {
+	if logPath == "" {
+		return ""
+	}
+	tail := logtail.Tail(logPath, BlockedLogLines, BlockedLogBytes)
+	if tail == "" {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(tail), "\n")
+	var errs []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && watchdog.IsErrorLine(trimmed) {
+			errs = append(errs, trimmed)
+		}
+	}
+	if len(errs) == 0 {
+		start := max(0, len(lines)-5)
+		errs = lines[start:]
+	} else if len(errs) > 8 {
+		errs = errs[len(errs)-8:]
+	}
+	return truncateRunes(strings.Join(errs, "\n"), maxLogSummaryChars)
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
 }
 
 func sanitizeFeedback(s string) string {
@@ -1238,8 +1353,22 @@ AGENTS.md、.claude/、.devin/ などプロジェクト規約ファイルは、�
 // appended to logPath; stdin is /dev/null so a prompt for input fails
 // fast instead of hanging. exec.Command (not CommandContext) on purpose:
 // cancelling lead must not kill a running agent (RFC §7).
+//
+// While Wait() runs, a live watchdog periodically checks stall, max runtime,
+// and thrashing via watchdog.CheckHealth, killing the process group and
+// returning *watchdog.StalledError on failure (issue #337).
 type ExecLauncher struct {
 	LookPath func(name string) (string, error)
+	// StuckAfter treats an agent with no log output this long as failed.
+	// Zero uses DefaultStuckAfter; negative disables the idle check.
+	StuckAfter time.Duration
+	// MaxRuntime caps one run. Zero uses DefaultMaxRuntime; negative disables.
+	MaxRuntime time.Duration
+	// PollInterval overrides the watchdog tick interval when positive.
+	PollInterval time.Duration
+	// ThrashThreshold sets repeated error line count for thrashing detection.
+	// Zero uses watchdog.DefaultThrashThreshold; negative disables.
+	ThrashThreshold int
 }
 
 var _ Launcher = (*ExecLauncher)(nil)
@@ -1273,18 +1402,93 @@ func (l *ExecLauncher) Start(ctx context.Context, dir string, argv []string, log
 		f.Close()
 		return nil, fmt.Errorf("dispatch: start %s: %w", argv[0], err)
 	}
-	return &execProcess{cmd: cmd, log: f}, nil
+	stuckAfter := l.StuckAfter
+	if stuckAfter == 0 {
+		stuckAfter = DefaultStuckAfter
+	} else if stuckAfter < 0 {
+		stuckAfter = 0
+	}
+	maxRuntime := l.MaxRuntime
+	if maxRuntime == 0 {
+		maxRuntime = DefaultMaxRuntime
+	} else if maxRuntime < 0 {
+		maxRuntime = 0
+	}
+	thrash := l.ThrashThreshold
+	if thrash == 0 {
+		thrash = watchdog.DefaultThrashThreshold
+	} else if thrash < 0 {
+		thrash = 0
+	}
+	return &execProcess{
+		cmd:             cmd,
+		log:             f,
+		logPath:         logPath,
+		startedAt:       time.Now(),
+		stuckAfter:      stuckAfter,
+		maxRuntime:      maxRuntime,
+		pollInterval:    l.PollInterval,
+		thrashThreshold: thrash,
+	}, nil
 }
 
 type execProcess struct {
-	cmd *exec.Cmd
-	log *os.File
+	cmd             *exec.Cmd
+	log             *os.File
+	logPath         string
+	startedAt       time.Time
+	stuckAfter      time.Duration
+	maxRuntime      time.Duration
+	pollInterval    time.Duration
+	thrashThreshold int
 }
 
 func (p *execProcess) Pid() int { return p.cmd.Process.Pid }
 
 func (p *execProcess) Wait() error {
+	stop := make(chan struct{})
+	killReason := p.watch(stop)
 	err := p.cmd.Wait()
+	close(stop)
+	reason := <-killReason
 	p.log.Close()
+	if reason != nil {
+		return &watchdog.StalledError{Reason: reason}
+	}
 	return err
+}
+
+func (p *execProcess) watch(stop <-chan struct{}) <-chan error {
+	out := make(chan error, 1)
+	if p.stuckAfter <= 0 && p.maxRuntime <= 0 && p.thrashThreshold <= 0 {
+		out <- nil
+		return out
+	}
+	interval := p.pollInterval
+	if interval <= 0 {
+		if p.stuckAfter > 0 || p.maxRuntime > 0 {
+			interval = watchdog.PollInterval(p.stuckAfter, p.maxRuntime)
+		} else {
+			interval = 5 * time.Second
+		}
+	}
+	pid := p.cmd.Process.Pid
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				out <- nil
+				return
+			case now := <-ticker.C:
+				if reason := watchdog.CheckHealth(p.logPath, p.startedAt, now, p.stuckAfter, p.maxRuntime, p.thrashThreshold); reason != nil {
+					_ = watchdog.KillProcessGroup(pid)
+					out <- reason
+					return
+				}
+			}
+		}
+	}()
+	return out
 }

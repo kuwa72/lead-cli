@@ -100,11 +100,16 @@ type Deps struct {
 	SpecAgent spec.AgentRunner
 }
 
-func (d Deps) specAgent(stallTimeout, maxRuntime time.Duration) spec.AgentRunner {
+func (d Deps) specAgent(stallTimeout, maxRuntime time.Duration, fallbacks ...string) spec.AgentRunner {
 	if d.SpecAgent != nil {
 		return d.SpecAgent
 	}
-	return &spec.ExecRunner{LookPath: d.LookPath, StallTimeout: stallTimeout, MaxRuntime: maxRuntime}
+	return &spec.ExecRunner{
+		LookPath:     d.LookPath,
+		StallTimeout: stallTimeout,
+		MaxRuntime:   maxRuntime,
+		Fallbacks:    fallbacks,
+	}
 }
 
 // headlessConfig loads the shared inbox-config.json next to the state file
@@ -1006,7 +1011,7 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		}
 		r := &spec.Runner{
 			Gh:     deps.gh(),
-			Agent:  deps.specAgent(stallTimeout, sayMaxRuntime),
+			Agent:  deps.specAgent(stallTimeout, sayMaxRuntime, cfg.FallbackAgents()...),
 			Out:    cmd.OutOrStdout(),
 			Notify: notifier,
 			Opts: spec.Options{
@@ -1045,7 +1050,7 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		}
 		r := &spec.Runner{
 			Gh:     deps.gh(),
-			Agent:  deps.specAgent(stallTimeout, sayMaxRuntime),
+			Agent:  deps.specAgent(stallTimeout, sayMaxRuntime, cfg.FallbackAgents()...),
 			Out:    cmd.OutOrStdout(),
 			Notify: notifier,
 			Opts: spec.Options{
@@ -1159,31 +1164,7 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 	opts.RunningCount = d.RunningCount
 	opts.Wake = d.Wake
 	d.Land = landRunner(cwd, filepath.Join(filepath.Dir(deps.stateFile()), "logs"))
-	opts.OnSettingsChange = func(c inbox.Config) {
-		cfg.Agent = c.Agent
-		cfg.AgentMode = c.AgentMode
-		cfg.IssueCreation = c.IssueCreation
-		cfg.NotifyDisabled = c.NotifyDisabled
-		if raw, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-			_ = os.MkdirAll(configDir, 0o755)
-			_ = os.WriteFile(configFile, raw, 0o644)
-		}
-		// agents.impl (when set in the file) still wins over the shared
-		// agent edited in the settings view (issue #231).
-		d.Opts.Agent = cfg.ImplAgent()
-		d.Opts.AgentMode = c.AgentMode
-		notifier.SetDisabled(c.NotifyDisabled)
-	}
-	opts.OnConfigChange = func(agent, mode string) {
-		cfg.Agent = agent
-		cfg.AgentMode = mode
-		if raw, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-			_ = os.MkdirAll(configDir, 0o755)
-			_ = os.WriteFile(configFile, raw, 0o644)
-		}
-		d.Opts.Agent = agent
-		d.Opts.AgentMode = mode
-	}
+	bindInboxConfigCallbacks(&opts, &cfg, configDir, configFile, d, notifier)
 
 	// A malformed inbox-config.json must not kill the inbox: fall back to
 	// defaults and surface the problem in the log pane (issue #215).
@@ -1242,6 +1223,38 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 	}
 	opts.Refresh = 30 * time.Second
 	return inbox.Run(inbox.New(opts))
+}
+
+func bindInboxConfigCallbacks(opts *inbox.Options, cfg *inbox.Config, configDir, configFile string, d *dispatch.Dispatcher, notifier *notify.OSNotifier) {
+	persist := func() {
+		if raw, err := json.MarshalIndent(cfg, "", "  "); err == nil {
+			_ = os.MkdirAll(configDir, 0o755)
+			_ = os.WriteFile(configFile, raw, 0o644)
+		}
+	}
+	opts.OnSettingsChange = func(c inbox.Config) {
+		cfg.Agent = c.Agent
+		cfg.AgentMode = c.AgentMode
+		cfg.IssueCreation = c.IssueCreation
+		cfg.NotifyDisabled = c.NotifyDisabled
+		persist()
+		// agents.impl (when set in the file) still wins over the shared
+		// agent edited in the settings view (issues #231, #337).
+		d.Opts.Agent = cfg.ImplAgent()
+		d.Opts.AgentMode = c.AgentMode
+		if notifier != nil {
+			notifier.SetDisabled(c.NotifyDisabled)
+		}
+	}
+	opts.OnConfigChange = func(agent, mode string) {
+		cfg.Agent = agent
+		cfg.AgentMode = mode
+		persist()
+		// OnConfigChange fires immediately after OnSettingsChange; keep
+		// agents.impl intact instead of overwriting with the shared agent.
+		d.Opts.Agent = cfg.ImplAgent()
+		d.Opts.AgentMode = mode
+	}
 }
 
 func isTerminal(f *os.File) bool {
@@ -1520,7 +1533,7 @@ func runSay(cmd *cobra.Command, deps Deps, oneLiner string) error {
 	repo := deps.gitRunner().OriginURL(cwd)
 	r := &spec.Runner{
 		Gh:     deps.gh(),
-		Agent:  deps.specAgent(stall, maxRun),
+		Agent:  deps.specAgent(stall, maxRun, cfg.FallbackAgents()...),
 		Out:    cmd.OutOrStdout(),
 		Notify: notify.New(notify.Options{Disabled: cfg.NotifyDisabled}),
 		Opts: spec.Options{
@@ -2471,7 +2484,7 @@ func postMergeOptions(deps Deps, timeout time.Duration) (finish.PostMergeOptions
 	if err != nil {
 		return finish.PostMergeOptions{}, err
 	}
-	opts.Agent = deps.specAgent(stallTimeout, maxRuntime)
+	opts.Agent = deps.specAgent(stallTimeout, maxRuntime, cfg.FallbackAgents()...)
 	opts.AgentName = cfg.ReviewAgent()
 	return opts, nil
 }
@@ -2620,7 +2633,7 @@ func runReview(cmd *cobra.Command, deps Deps, raw string) error {
 
 	r := &review.Runner{
 		Gh:    deps.gh(),
-		Agent: deps.specAgent(stallTimeout, maxRuntime),
+		Agent: deps.specAgent(stallTimeout, maxRuntime, cfg.FallbackAgents()...),
 		Git:   deps.gitRunner(),
 		Opts: review.Options{
 			PR:         pr,
@@ -2844,7 +2857,7 @@ func runScenarioRun(cmd *cobra.Command, deps Deps, raw string) error {
 		return err
 	}
 	r := &scenario.Runner{
-		Agent: deps.specAgent(stallTimeout, maxRuntime),
+		Agent: deps.specAgent(stallTimeout, maxRuntime, cfg.FallbackAgents()...),
 		Opts: scenario.Options{
 			Issue:        issue,
 			ScenarioPath: scenarioPath,

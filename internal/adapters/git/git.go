@@ -378,6 +378,34 @@ func (r *Runner) PushForceWithLease(dir, remote, refspec string) error {
 	return err
 }
 
+// DiffStat returns `git diff --stat` for dir against the merge-base with base
+// (auto-resolved when empty), covering both committed branch changes and
+// uncommitted edits. Falls back to `HEAD` when no base ref exists.
+func (r *Runner) DiffStat(dir, base string) (string, error) {
+	if base == "" {
+		base = r.ResolveDefaultBase(dir)
+	}
+	target := ""
+	if base != "" {
+		for _, cand := range []string{"origin/" + base, base} {
+			if out, err := r.run(context.Background(), dir, "merge-base", cand, "HEAD"); err == nil {
+				if sha := strings.TrimSpace(string(out)); sha != "" {
+					target = sha
+					break
+				}
+			}
+		}
+	}
+	if target == "" {
+		target = "HEAD"
+	}
+	out, err := r.run(context.Background(), dir, "diff", "--stat", target)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 
 // OriginURL returns remote.origin.url ("" when unset).
 func (r *Runner) OriginURL(repoDir string) string {
