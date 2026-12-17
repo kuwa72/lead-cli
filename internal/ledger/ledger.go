@@ -37,6 +37,21 @@ const (
 	OutcomePaused          = "paused"
 )
 
+// Failure taxonomy constants recorded on failed runs/merges.
+const (
+	FailureCIFail          = "ci_fail"
+	FailureReviewNeedsWork = "review_needs_work"
+	FailureScenarioFail    = "scenario_fail"
+	FailureScenarioError   = "scenario_error"
+	FailureMergeConflict   = "merge_conflict"
+	FailureStallTimeout    = "stall_timeout"
+	FailureThrashingLoop   = "thrashing_loop"
+	FailureRateLimit       = "rate_limit"
+	FailureGuardrail       = "guardrail"
+	FailureAgentError      = "agent_error"
+	FailurePostMergeRevert = "postmerge_revert"
+)
+
 // Record is one run. Fields that a caller cannot know stay empty.
 type Record struct {
 	Repo  string `json:"repo,omitempty"`
@@ -52,8 +67,93 @@ type Record struct {
 	Attempts  int       `json:"attempts,omitempty"`
 	PR        int       `json:"pr,omitempty"`
 	// Scenarios is "passed/total" (e.g. "3/4"); empty when none ran.
-	Scenarios string `json:"scenarios,omitempty"`
-	RevertOf  string `json:"revert_of,omitempty"`
+	Scenarios          string  `json:"scenarios,omitempty"`
+	RevertOf           string  `json:"revert_of,omitempty"`
+	FailureReason      string  `json:"failure_reason,omitempty"`
+	InputTokens        int     `json:"input_tokens,omitempty"`
+	OutputTokens       int     `json:"output_tokens,omitempty"`
+	CostUSD            float64 `json:"cost_usd,omitempty"`
+	ToolCalls          int     `json:"tool_calls,omitempty"`
+	ConflictRecoveries int     `json:"conflict_recoveries,omitempty"`
+}
+
+// ClassifyFailure maps an outcome and error/pause message to a failure
+// taxonomy code. Success and non-failure outcomes yield "".
+func ClassifyFailure(outcome string, errMsg string) string {
+	switch outcome {
+	case OutcomeCompleted, OutcomeAwaitingHuman:
+		return ""
+	case OutcomePostMergeFailed:
+		return FailurePostMergeRevert
+	case OutcomeGuardrail:
+		return FailureGuardrail
+	}
+
+	lower := strings.ToLower(errMsg)
+	switch {
+	case strings.Contains(lower, "--override-guardrail") ||
+		strings.Contains(lower, "protected files") ||
+		strings.Contains(lower, "guardrail"):
+		return FailureGuardrail
+	case strings.Contains(lower, "merge conflict") ||
+		strings.Contains(lower, "not mergeable") ||
+		strings.Contains(lower, "merge commit cannot be cleanly created") ||
+		strings.Contains(lower, "is dirty") ||
+		strings.Contains(lower, "conflicting"):
+		return FailureMergeConflict
+	case strings.Contains(lower, "thrashing"):
+		return FailureThrashingLoop
+	case strings.Contains(lower, "stall:") ||
+		strings.Contains(lower, "max_runtime") ||
+		strings.Contains(lower, "exceeded maximum runtime") ||
+		strings.Contains(lower, "produced no output"):
+		return FailureStallTimeout
+	case containsAny(lower,
+		"rate limit", "rate_limit", "ratelimit",
+		"quota exceeded", "quota_exceeded", "exceeded your current quota",
+		"insufficient_quota", "usage limit", "too many requests",
+		"resource_exhausted", "overloaded_error",
+		"http 429", "status 429", " 429", "429 ",
+	):
+		return FailureRateLimit
+	case strings.Contains(lower, "scenarios=error") ||
+		strings.Contains(lower, "scenario harness failed") ||
+		strings.Contains(lower, "scenario_error"):
+		return FailureScenarioError
+	case strings.Contains(lower, "generated scenarios are") ||
+		strings.Contains(lower, "scenario gate") ||
+		strings.Contains(lower, "no passing review result") ||
+		strings.Contains(lower, "no stored scenario") ||
+		strings.Contains(lower, "scenario score") ||
+		strings.Contains(lower, "scenario_fail"):
+		return FailureScenarioFail
+	case strings.Contains(lower, "review:needs-work") ||
+		strings.Contains(lower, "needs-work") ||
+		strings.Contains(lower, "land: review "):
+		return FailureReviewNeedsWork
+	case strings.Contains(lower, "failing checks:") ||
+		strings.Contains(lower, "skipped checks are not a pass") ||
+		strings.Contains(lower, "timeout waiting for checks") ||
+		strings.Contains(lower, "land: ci:"):
+		return FailureCIFail
+	}
+
+	if outcome == OutcomePaused {
+		return ""
+	}
+	if outcome == "" && errMsg == "" {
+		return ""
+	}
+	return FailureAgentError
+}
+
+func containsAny(s string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
 }
 
 // ForRepo keeps the records that belong to repo. Records without a repo
@@ -132,52 +232,96 @@ func Read(path string) ([]Record, error) {
 	return recs, nil
 }
 
+// AgentStats aggregates performance and usage metrics for a single agent.
+type AgentStats struct {
+	Runs           int           `json:"runs"`
+	Completed      int           `json:"completed"`
+	FirstPassCount int           `json:"first_pass_count"`
+	SuccessRate    float64       `json:"success_rate"`
+	FirstPassRate  float64       `json:"first_pass_rate"`
+	MedianTime     time.Duration `json:"-"`
+	MedianSecs     float64       `json:"median_duration_seconds"`
+	TotalCostUSD   float64       `json:"total_cost_usd,omitempty"`
+	TotalTokens    int           `json:"total_tokens,omitempty"`
+}
+
 // Stats is the aggregate `lead stats` prints.
 type Stats struct {
-	Runs        int           `json:"runs"`
-	Completed   int           `json:"completed"`
-	Failed      int           `json:"failed"`
-	Awaiting    int           `json:"awaiting_human"`
-	SuccessRate float64       `json:"success_rate"`
-	MedianTime  time.Duration `json:"-"`
-	MedianSecs  float64       `json:"median_duration_seconds"`
-	Reverts     int           `json:"reverts"`
-	Scenarios   int           `json:"scenarios_passed"`
-	ScenarioAll int           `json:"scenarios_total"`
+	Runs               int                   `json:"runs"`
+	Completed          int                   `json:"completed"`
+	Failed             int                   `json:"failed"`
+	Awaiting           int                   `json:"awaiting_human"`
+	FirstPassCount     int                   `json:"first_pass_count"`
+	FirstPassRate      float64               `json:"first_pass_rate"`
+	SuccessRate        float64               `json:"success_rate"`
+	MedianTime         time.Duration         `json:"-"`
+	MedianSecs         float64               `json:"median_duration_seconds"`
+	Reverts            int                   `json:"reverts"`
+	Scenarios          int                   `json:"scenarios_passed"`
+	ScenarioAll        int                   `json:"scenarios_total"`
+	ConflictRecoveries int                   `json:"conflict_recoveries,omitempty"`
+	TotalCostUSD       float64               `json:"total_cost_usd,omitempty"`
+	TotalTokens        int                   `json:"total_tokens,omitempty"`
+	ByAgent            map[string]AgentStats `json:"by_agent,omitempty"`
+	ByFailureReason    map[string]int        `json:"by_failure_reason,omitempty"`
 }
 
 // Aggregate folds records into Stats. Empty input yields zeros (never NaN).
 func Aggregate(recs []Record) Stats {
 	var s Stats
 	var durations []time.Duration
+	type agentAcc struct {
+		stats     AgentStats
+		durations []time.Duration
+	}
+	agents := map[string]*agentAcc{}
+	failures := map[string]int{}
+
 	// The same revert can be recorded by finish and by a manual
 	// `lead postmerge` retry; count the merge commit once (issue #275 F8).
 	seenReverts := map[string]bool{}
-	countRevert := func(r Record) {
+	countRevert := func(r Record) bool {
 		if r.RevertOf != "" {
 			if seenReverts[r.RevertOf] {
-				return
+				return false
 			}
 			seenReverts[r.RevertOf] = true
 		}
 		s.Reverts++
+		return true
 	}
+
 	for _, r := range recs {
+		tokens := r.InputTokens + r.OutputTokens
+		s.TotalTokens += tokens
+		s.TotalCostUSD += r.CostUSD
+		s.ConflictRecoveries += r.ConflictRecoveries
+
 		if r.Phase == PhaseMerge {
-			// A merge event: contributes scenarios/reverts, not attempts.
+			// A merge event: contributes scenarios/reverts/failure taxonomy, not attempts.
 			if pass, total, ok := parseScenarios(r.Scenarios); ok {
 				s.Scenarios += pass
 				s.ScenarioAll += total
 			}
+			countedRevert := true
 			if r.Outcome == OutcomePostMergeFailed {
-				countRevert(r)
+				countedRevert = countRevert(r)
+			}
+			if r.FailureReason != "" && (r.FailureReason != FailurePostMergeRevert || countedRevert) {
+				failures[r.FailureReason]++
 			}
 			continue
 		}
+
 		s.Runs++
+		isFirstPass := false
 		switch r.Outcome {
 		case OutcomeCompleted:
 			s.Completed++
+			if r.Attempts <= 1 && r.ConflictRecoveries == 0 {
+				s.FirstPassCount++
+				isFirstPass = true
+			}
 		case OutcomeAwaitingHuman:
 			s.Awaiting++
 		case OutcomePostMergeFailed:
@@ -186,19 +330,67 @@ func Aggregate(recs []Record) Stats {
 		default:
 			s.Failed++
 		}
+		if r.FailureReason != "" {
+			failures[r.FailureReason]++
+		}
+		var dur time.Duration
 		if !r.StartedAt.IsZero() && !r.EndedAt.IsZero() && r.EndedAt.After(r.StartedAt) {
-			durations = append(durations, r.EndedAt.Sub(r.StartedAt))
+			dur = r.EndedAt.Sub(r.StartedAt)
+			durations = append(durations, dur)
+		}
+		if r.Agent != "" {
+			acc, ok := agents[r.Agent]
+			if !ok {
+				acc = &agentAcc{}
+				agents[r.Agent] = acc
+			}
+			acc.stats.Runs++
+			if r.Outcome == OutcomeCompleted {
+				acc.stats.Completed++
+			}
+			if isFirstPass {
+				acc.stats.FirstPassCount++
+			}
+			acc.stats.TotalTokens += tokens
+			acc.stats.TotalCostUSD += r.CostUSD
+			if dur > 0 {
+				acc.durations = append(acc.durations, dur)
+			}
 		}
 	}
+
 	if s.Runs > 0 {
 		s.SuccessRate = float64(s.Completed) / float64(s.Runs)
+		s.FirstPassRate = float64(s.FirstPassCount) / float64(s.Runs)
 	}
 	if len(durations) > 0 {
-		sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
-		s.MedianTime = durations[len(durations)/2]
+		s.MedianTime = medianDuration(durations)
 		s.MedianSecs = s.MedianTime.Seconds()
 	}
+	if len(agents) > 0 {
+		s.ByAgent = make(map[string]AgentStats, len(agents))
+		for name, acc := range agents {
+			st := acc.stats
+			if st.Runs > 0 {
+				st.SuccessRate = float64(st.Completed) / float64(st.Runs)
+				st.FirstPassRate = float64(st.FirstPassCount) / float64(st.Runs)
+			}
+			if len(acc.durations) > 0 {
+				st.MedianTime = medianDuration(acc.durations)
+				st.MedianSecs = st.MedianTime.Seconds()
+			}
+			s.ByAgent[name] = st
+		}
+	}
+	if len(failures) > 0 {
+		s.ByFailureReason = failures
+	}
 	return s
+}
+
+func medianDuration(durations []time.Duration) time.Duration {
+	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+	return durations[len(durations)/2]
 }
 
 func parseScenarios(v string) (pass, total int, ok bool) {
@@ -224,6 +416,7 @@ func (s Stats) String() string {
 		fmt.Fprintf(&b, "awaiting human: %d\n", s.Awaiting)
 	}
 	fmt.Fprintf(&b, "success rate: %.1f%%\n", s.SuccessRate*100)
+	fmt.Fprintf(&b, "first-pass: %d/%d (%.1f%%)\n", s.FirstPassCount, s.Runs, s.FirstPassRate*100)
 	if s.MedianTime > 0 {
 		fmt.Fprintf(&b, "median duration: %s\n", s.MedianTime.Round(time.Second))
 	}
@@ -233,5 +426,143 @@ func (s Stats) String() string {
 	if s.ScenarioAll > 0 {
 		fmt.Fprintf(&b, "scenarios: %d/%d\n", s.Scenarios, s.ScenarioAll)
 	}
+	if s.ConflictRecoveries > 0 {
+		fmt.Fprintf(&b, "conflict recoveries: %d\n", s.ConflictRecoveries)
+	}
+	if s.TotalTokens > 0 || s.TotalCostUSD > 0 {
+		if s.TotalCostUSD > 0 {
+			fmt.Fprintf(&b, "usage: %d tokens ($%.4f)\n", s.TotalTokens, s.TotalCostUSD)
+		} else {
+			fmt.Fprintf(&b, "usage: %d tokens\n", s.TotalTokens)
+		}
+	}
+	if len(s.ByAgent) > 0 {
+		b.WriteString("by agent:\n")
+		names := make([]string, 0, len(s.ByAgent))
+		for name := range s.ByAgent {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			st := s.ByAgent[name]
+			line := fmt.Sprintf("  %s: %d runs, %d completed, %.1f%% success, %.1f%% first-pass",
+				name, st.Runs, st.Completed, st.SuccessRate*100, st.FirstPassRate*100)
+			if st.MedianTime > 0 {
+				line += fmt.Sprintf(", median %s", st.MedianTime.Round(time.Second))
+			}
+			if st.TotalTokens > 0 || st.TotalCostUSD > 0 {
+				if st.TotalCostUSD > 0 {
+					line += fmt.Sprintf(", %d tokens ($%.4f)", st.TotalTokens, st.TotalCostUSD)
+				} else {
+					line += fmt.Sprintf(", %d tokens", st.TotalTokens)
+				}
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+	if len(s.ByFailureReason) > 0 {
+		b.WriteString("failures:\n")
+		reasons := make([]string, 0, len(s.ByFailureReason))
+		for r := range s.ByFailureReason {
+			reasons = append(reasons, r)
+		}
+		sort.Slice(reasons, func(i, j int) bool {
+			if s.ByFailureReason[reasons[i]] != s.ByFailureReason[reasons[j]] {
+				return s.ByFailureReason[reasons[i]] > s.ByFailureReason[reasons[j]]
+			}
+			return reasons[i] < reasons[j]
+		})
+		for _, r := range reasons {
+			fmt.Fprintf(&b, "  %s: %d\n", r, s.ByFailureReason[r])
+		}
+	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// Suggestion is a deterministic harness improvement recommendation derived from Stats.
+type Suggestion struct {
+	Category string `json:"category"`
+	Metric   string `json:"metric"`
+	Action   string `json:"action"`
+}
+
+// Suggest analyzes aggregated stats and returns deterministic harness improvement
+// recommendations. Empty or insufficient histories yield nil.
+func Suggest(s Stats) []Suggestion {
+	if s.Runs == 0 {
+		return nil
+	}
+	var out []Suggestion
+	if s.Runs >= 3 && s.FirstPassRate < 0.5 {
+		out = append(out, Suggestion{
+			Category: "first_pass",
+			Metric:   fmt.Sprintf("first-pass rate %.1f%% (%d/%d)", s.FirstPassRate*100, s.FirstPassCount, s.Runs),
+			Action:   "Strengthen issue acceptance criteria and pre-dispatch scenarios (`lead ready` / `lead grill`) so agents succeed on the first attempt.",
+		})
+	}
+
+	isFrequent := func(count int) bool {
+		return count >= 2 || (s.Runs >= 2 && float64(count)/float64(s.Runs) >= 0.3)
+	}
+
+	reasonRules := []struct {
+		reason   string
+		category string
+		action   string
+	}{
+		{FailureStallTimeout, "stall_timeout", "Review `stall_timeout` / `max_runtime` in inbox-config.json or split oversized issues into smaller tasks."},
+		{FailureThrashingLoop, "thrashing_loop", "Inspect repeated error patterns in agent logs and add missing test fixtures, setup scripts, or AGENTS.md guidance."},
+		{FailureRateLimit, "rate_limit", "Configure `fallback_agents` in inbox-config.json or reduce `--parallel` to avoid API quota exhaustion."},
+		{FailureReviewNeedsWork, "review_needs_work", "Align implementation prompts/AGENTS.md with review standards and require local `./test/run-tests.sh` before PR creation."},
+		{FailureCIFail, "ci_fail", "Ensure agents run the full local test/lint suite matching CI before opening or updating PRs."},
+		{FailureGuardrail, "guardrail", "Keep protected files (`AGENTS.md`, `.agents/`) out of automated agent scope unless explicitly required."},
+		{FailurePostMergeRevert, "postmerge_revert", "Strengthen pre-merge CI and scenario coverage to catch regressions before landing on main."},
+	}
+	for _, rule := range reasonRules {
+		if cnt := s.ByFailureReason[rule.reason]; cnt > 0 && isFrequent(cnt) {
+			out = append(out, Suggestion{
+				Category: rule.category,
+				Metric:   fmt.Sprintf("%s: %d", rule.reason, cnt),
+				Action:   rule.action,
+			})
+		}
+	}
+
+	scenarioFailures := s.ByFailureReason[FailureScenarioFail] + s.ByFailureReason[FailureScenarioError]
+	if scenarioFailures > 0 && isFrequent(scenarioFailures) {
+		out = append(out, Suggestion{
+			Category: "scenario",
+			Metric:   fmt.Sprintf("scenario failures/errors: %d", scenarioFailures),
+			Action:   "Audit scenario test commands and environment prerequisites (`lead scenario`) to eliminate flaky or failing steps.",
+		})
+	}
+
+	conflictCount := s.ByFailureReason[FailureMergeConflict] + s.ConflictRecoveries
+	if conflictCount > 0 && isFrequent(conflictCount) {
+		out = append(out, Suggestion{
+			Category: "merge_conflict",
+			Metric:   fmt.Sprintf("merge conflicts/recoveries: %d", conflictCount),
+			Action:   "Lower `--parallel` concurrency or avoid dispatching overlapping files simultaneously.",
+		})
+	}
+
+	if len(s.ByAgent) > 0 {
+		names := make([]string, 0, len(s.ByAgent))
+		for name := range s.ByAgent {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			st := s.ByAgent[name]
+			if st.Runs >= 2 && st.SuccessRate < 0.5 {
+				out = append(out, Suggestion{
+					Category: "agent_performance",
+					Metric:   fmt.Sprintf("agent %s success rate %.1f%% (%d/%d)", name, st.SuccessRate*100, st.Completed, st.Runs),
+					Action:   fmt.Sprintf("Consider switching default/fallback agent away from %s or narrowing its task types.", name),
+				})
+			}
+		}
+	}
+
+	return out
 }

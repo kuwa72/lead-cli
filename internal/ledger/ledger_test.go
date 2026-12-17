@@ -136,3 +136,171 @@ func TestAggregateMergePhaseIsNotARun(t *testing.T) {
 		t.Fatalf("scenarios = %d/%d, want 2/2 from the merge record", s.Scenarios, s.ScenarioAll)
 	}
 }
+
+func TestReadLegacyRecordsWithoutNewFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runs.jsonl")
+	legacy := `{"repo":"o/r","issue":1,"phase":"run","agent":"devin","started_at":"2026-10-29T01:00:00Z","ended_at":"2026-10-29T01:10:00Z","outcome":"completed","attempts":1,"pr":10}
+{"repo":"o/r","issue":2,"phase":"run","agent":"claude","started_at":"2026-10-29T02:00:00Z","ended_at":"2026-10-29T02:20:00Z","outcome":"blocked","attempts":3}
+`
+	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read legacy: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("len = %d, want 2", len(recs))
+	}
+	if recs[0].FailureReason != "" || recs[0].InputTokens != 0 || recs[0].CostUSD != 0 || recs[0].ToolCalls != 0 || recs[0].ConflictRecoveries != 0 {
+		t.Errorf("legacy record should zero-default new fields, got %+v", recs[0])
+	}
+}
+
+func TestClassifyFailure(t *testing.T) {
+	cases := []struct {
+		name    string
+		outcome string
+		errMsg  string
+		want    string
+	}{
+		{"completed is empty", OutcomeCompleted, "", ""},
+		{"awaiting human is empty", OutcomeAwaitingHuman, "", ""},
+		{"postmerge failed", OutcomePostMergeFailed, "smoke failed", FailurePostMergeRevert},
+		{"guardrail outcome", OutcomeGuardrail, "", FailureGuardrail},
+		{"guardrail message", OutcomeBlocked, "requires --override-guardrail", FailureGuardrail},
+		{"merge conflict", OutcomeRetry, "PR #9: merge conflict; resolve it first", FailureMergeConflict},
+		{"thrashing", OutcomeRetry, "stalled: thrashing: repeated failure 5 times", FailureThrashingLoop},
+		{"stall timeout", OutcomeRetry, "stalled: stall: agent produced no output for 30m", FailureStallTimeout},
+		{"max runtime", OutcomeBlocked, "stalled: max_runtime: agent exceeded maximum runtime", FailureStallTimeout},
+		{"rate limit", OutcomeRetry, "error: 429 Too Many Requests - rate limit exceeded", FailureRateLimit},
+		{"scenario error", OutcomePaused, "scenario harness failed (scenarios=error)", FailureScenarioError},
+		{"scenario fail", OutcomePaused, "generated scenarios are 1/2; fix failing steps", FailureScenarioFail},
+		{"review needs work", OutcomeRetry, "land: review 9 --issue 7: exit status 1\nVERDICT: needs-work", FailureReviewNeedsWork},
+		{"ci fail", OutcomeError, "PR #9: failing checks: test, lint", FailureCIFail},
+		{"agent error fallback", OutcomeBlocked, "agent exited without closing the issue", FailureAgentError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyFailure(tc.outcome, tc.errMsg); got != tc.want {
+				t.Errorf("ClassifyFailure(%q, %q) = %q, want %q", tc.outcome, tc.errMsg, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAggregateFirstPassByAgentFailuresAndUsage(t *testing.T) {
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	recs := []Record{
+		{
+			Phase: PhaseRun, Agent: "claude", Outcome: OutcomeCompleted, Attempts: 1,
+			StartedAt: base, EndedAt: base.Add(10 * time.Minute),
+			InputTokens: 1000, OutputTokens: 200, CostUSD: 0.05, ToolCalls: 8,
+		},
+		{
+			Phase: PhaseRun, Agent: "claude", Outcome: OutcomeCompleted, Attempts: 2,
+			StartedAt: base, EndedAt: base.Add(20 * time.Minute),
+			InputTokens: 1500, OutputTokens: 300, CostUSD: 0.07, ToolCalls: 12,
+		},
+		{
+			Phase: PhaseRun, Agent: "claude", Outcome: OutcomeCompleted, Attempts: 1, ConflictRecoveries: 1,
+			StartedAt: base, EndedAt: base.Add(30 * time.Minute),
+			InputTokens: 500, OutputTokens: 100, CostUSD: 0.02, ToolCalls: 4,
+		},
+		{
+			Phase: PhaseRun, Agent: "codex", Outcome: OutcomeBlocked, Attempts: 3, FailureReason: FailureStallTimeout,
+			StartedAt: base, EndedAt: base.Add(40 * time.Minute),
+			InputTokens: 2000, OutputTokens: 400, CostUSD: 0.10, ToolCalls: 15,
+		},
+		{
+			Phase: PhaseMerge, Outcome: OutcomeError, FailureReason: FailureCIFail,
+		},
+	}
+
+	s := Aggregate(recs)
+	if s.Runs != 4 || s.Completed != 3 || s.Failed != 1 {
+		t.Fatalf("basic counts = %+v", s)
+	}
+	if s.FirstPassCount != 1 {
+		t.Errorf("FirstPassCount = %d, want 1", s.FirstPassCount)
+	}
+	if s.FirstPassRate < 0.249 || s.FirstPassRate > 0.251 {
+		t.Errorf("FirstPassRate = %v, want 0.25", s.FirstPassRate)
+	}
+	if s.ConflictRecoveries != 1 {
+		t.Errorf("ConflictRecoveries = %d, want 1", s.ConflictRecoveries)
+	}
+	if s.TotalTokens != 6000 {
+		t.Errorf("TotalTokens = %d, want 6000", s.TotalTokens)
+	}
+	if s.TotalCostUSD < 0.239 || s.TotalCostUSD > 0.241 {
+		t.Errorf("TotalCostUSD = %v, want 0.24", s.TotalCostUSD)
+	}
+	if s.ByFailureReason[FailureStallTimeout] != 1 || s.ByFailureReason[FailureCIFail] != 1 {
+		t.Errorf("ByFailureReason = %+v", s.ByFailureReason)
+	}
+
+	cl, ok := s.ByAgent["claude"]
+	if !ok {
+		t.Fatalf("missing claude in ByAgent: %+v", s.ByAgent)
+	}
+	if cl.Runs != 3 || cl.Completed != 3 || cl.SuccessRate != 1.0 {
+		t.Errorf("claude stats = %+v", cl)
+	}
+	if cl.FirstPassRate < 0.33 || cl.FirstPassRate > 0.34 {
+		t.Errorf("claude FirstPassRate = %v, want ~0.333", cl.FirstPassRate)
+	}
+	if cl.TotalTokens != 3600 || cl.MedianTime != 20*time.Minute {
+		t.Errorf("claude tokens/median = %+v", cl)
+	}
+	cx := s.ByAgent["codex"]
+	if cx.Runs != 1 || cx.Completed != 0 || cx.TotalTokens != 2400 {
+		t.Errorf("codex stats = %+v", cx)
+	}
+
+	rendered := s.String()
+	for _, want := range []string{"first-pass:", "by agent:", "claude:", "failures:", "stall_timeout: 1", "conflict recoveries: 1"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("Stats.String() missing %q:\n%s", want, rendered)
+		}
+	}
+}
+
+func TestSuggestDeterministic(t *testing.T) {
+	if got := Suggest(Aggregate(nil)); len(got) != 0 {
+		t.Fatalf("Suggest on empty = %+v, want empty", got)
+	}
+
+	s := Stats{
+		Runs:               6,
+		Completed:          2,
+		Failed:             4,
+		SuccessRate:        2.0 / 6.0,
+		FirstPassCount:     1,
+		FirstPassRate:      1.0 / 6.0,
+		ConflictRecoveries: 2,
+		ByFailureReason: map[string]int{
+			FailureStallTimeout: 2,
+			FailureRateLimit:    2,
+		},
+		ByAgent: map[string]AgentStats{
+			"codex": {Runs: 3, Completed: 0, SuccessRate: 0},
+		},
+	}
+	suggestions := Suggest(s)
+	if len(suggestions) < 4 {
+		t.Fatalf("expected multiple suggestions, got %+v", suggestions)
+	}
+	cats := map[string]bool{}
+	for _, sg := range suggestions {
+		if sg.Category == "" || sg.Metric == "" || sg.Action == "" {
+			t.Errorf("incomplete suggestion: %+v", sg)
+		}
+		cats[sg.Category] = true
+	}
+	for _, want := range []string{"first_pass", "stall_timeout", "rate_limit", "merge_conflict", "agent_performance"} {
+		if !cats[want] {
+			t.Errorf("missing suggestion category %q in %+v", want, suggestions)
+		}
+	}
+}

@@ -320,11 +320,17 @@ func Run(ctx context.Context, gh ports.GhClient, store *state.Store, issue int, 
 		if revertOf == "" {
 			revertOf = w.PostMergeRevertOf
 		}
+		outcome := mergeOutcome(res, err, opts)
+		errMsg := res.Message
+		if err != nil {
+			errMsg = err.Error()
+		}
 		if aerr := ledger.Append(opts.LedgerPath, ledger.Record{
 			Repo: repo, Issue: issue, Phase: ledger.PhaseMerge, Mode: w.Mode, PR: prNumber,
 			StartedAt: started, EndedAt: time.Now(),
-			Outcome:  mergeOutcome(res, err, opts),
-			RevertOf: revertOf,
+			Outcome:       outcome,
+			RevertOf:      revertOf,
+			FailureReason: ledger.ClassifyFailure(outcome, errMsg),
 		}); aerr != nil {
 			fmt.Fprintf(os.Stderr, "finish: ledger: %v\n", aerr)
 		}

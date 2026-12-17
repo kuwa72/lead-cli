@@ -15,6 +15,7 @@ import (
 
 	"github.com/kuwa72/lead-cli/internal/dispatch"
 	"github.com/kuwa72/lead-cli/internal/landing"
+	"github.com/kuwa72/lead-cli/internal/logtail"
 	"github.com/kuwa72/lead-cli/internal/notify"
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/projinit"
@@ -140,11 +141,14 @@ type Model struct {
 	detailPrBody      string
 	detailPrNum       int
 	detailPrErr       bool
-	detailComments    []ports.Comment
-	detailCommentsErr bool
-	detailAgentLog    string
-	detailPrDiff      string
-	detailPrDiffErr   bool
+	detailComments      []ports.Comment
+	detailCommentsErr   bool
+	detailPrComments    []ports.Comment
+	detailAgentLog      string
+	detailLogSummary    logtail.Summary
+	detailHasLogSummary bool
+	detailPrDiff        string
+	detailPrDiffErr     bool
 	previewOffset     int
 	inspectorFocus    bool
 	inspectorTab      int

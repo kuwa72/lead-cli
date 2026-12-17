@@ -257,4 +257,7 @@ func TestRun_PostMergeFailureRevertsAndDoesNotClose(t *testing.T) {
 	if len(recs) != 1 || recs[0].Outcome != ledger.OutcomePostMergeFailed || recs[0].RevertOf != testSHA {
 		t.Fatalf("ledger = %+v, want one postmerge-failed record reverting %s", recs, testSHA)
 	}
+	if recs[0].FailureReason != ledger.FailurePostMergeRevert {
+		t.Fatalf("ledger failure_reason = %q, want %q", recs[0].FailureReason, ledger.FailurePostMergeRevert)
+	}
 }

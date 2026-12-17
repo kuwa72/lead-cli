@@ -561,6 +561,13 @@ func (m Model) previewWrappedBody(w, bodyH int) ([]string, bool) {
 // bodyH even when earlier log lines wrap across multiple rows.
 func (m Model) liveLogWrappedBody(it *Item, w, bodyH int) ([]string, bool) {
 	var headerVisual []string
+	if m.inspectorTab == inspectorTabOverview {
+		if ev := m.evidenceSummaryLines(it); len(ev) > 0 {
+			for _, l := range ev {
+				headerVisual = append(headerVisual, wrapCells(Sanitize(l), w)...)
+			}
+		}
+	}
 	headerVisual = append(headerVisual, wrapCells("Agent Live Output", w)...)
 	if meta := runningMetaLine(it, m.detailPrNum, m.detailPrErr, m.now()); meta != "" {
 		headerVisual = append(headerVisual, wrapCells(meta, w)...)
