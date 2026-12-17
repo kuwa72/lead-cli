@@ -15,6 +15,8 @@ Sections:
 - 最近マージ (`merged`, collapsible): recently merged issues for staging verification
 - 実行中 (`running`, collapsible): currently running agents
 
+Selecting an issue shows an `Evidence & Status` summary at the top of the preview pane (latest PR review verdict/scenarios/blockers, failure taxonomy or last error, and JSONL log activity/token/cost summary).
+
 ### Keys
 
 | Key | Action |
@@ -47,17 +49,17 @@ Sections:
 | `lead resume <issue\|branch\|pr>` | reconnect to existing work without creating a new branch or PR |
 | `lead lgtm <n>` | add `lgtm` label and post LGTM comment |
 | `lead unlgtm <n>` | remove `lgtm` label |
-| `lead dispatch` | hand `ready` issues to headless agents |
+| `lead dispatch` | hand `ready` issues to headless agents via a continuous worker pool (immediate slot refill, live watchdog/thrashing detection, structured retry handoff, quota failover) |
 | `lead status` | show active workflows and in-flight landings (CI / review / finish) |
-| `lead stats` | aggregate recorded runs (success rate, duration) |
+| `lead stats` | aggregate recorded runs (`FirstPassRate`, per-agent/failure-reason breakdown, `--suggest`) |
 | `lead say <one-liner>` | create `needs-review` issues from a one-liner (`--settled` files validated issues as `ready`) |
 | `lead new` | create an issue from a validated template (`--ready` enqueues it directly) |
 | `lead ready <n>` | validate an existing issue body and move it to `ready` |
 | `lead grill <n>` | settle an issue body in `$EDITOR`, then validate and move it to `ready` |
 | `lead finish <n>` | wait CI, squash-merge the PR, and close the issue |
 | `lead postmerge <n>` | re-run the post-merge smoke; revert main and file an incident when it fails |
-| `lead review <pr>` | run an independent headless review; label `review:pass` / `review:needs-work` |
-| `lead land <n>` | review then finish a dispatched PR (orchestrator step; `--pr` overrides) |
+| `lead review <pr>` | run an independent headless review with deterministic diff pre-checks (`BLOCKERS` / `ADVISORIES`); label `review:pass` / `review:needs-work` |
+| `lead land <n>` | serialize via land lock, auto-rebase, review then finish a dispatched PR (`--pr` overrides) |
 | `lead scenario` | store issue scenarios outside the worktree; generate and run throwaway tests (`add` / `list` / `run`) |
 | `lead clean <n>` | remove the workflow worktree and state |
 | `lead peek <n>` | open the running agent log with `$PAGER` |
@@ -157,8 +159,13 @@ documented in [docs/config.md](docs/config.md).
    scenario file exists but no review result was recorded, finish pauses
    instead of merging. `lead ready` freezes the issue body's `## シナリオ`
    before implementation; a body that declares one but has no stored
-   scenario also pauses.
-3. The PR does not touch protected convention files (`AGENTS.md`, `.github/`,
+   scenario also pauses. Scenario runs fail closed if they pollute the
+   worktree outside `.lead-scenario`.
+3. `lead review <pr>` runs deterministic diff pre-checks (test-tampering
+   signals, change scope, 160 KiB priority-preserving diff budget) and
+   separates `BLOCKERS` from `ADVISORIES`; any non-empty `### BLOCKERS`
+   forces `VERDICT: needs-work`.
+4. The PR does not touch protected convention files (`AGENTS.md`, `.github/`,
    `.claude/`, …).
 
 There is no approval step and no `risk:*` label gate any more; `review:pass`
@@ -167,9 +174,14 @@ path stops an attempted merge (`--merge` or the auto path), `lead finish`
 exits 0, prints the reason, and comments it on the issue. A failing CI check
 is an error (exit 1) and is not posted as a pause.
 
-`lead dispatch` stops the implementation agent at the PR and then runs
-`lead land <issue> --pr <pr>`: review first, finish only when the review
-passed. The implementer never judges or merges its own work (issue #298).
+`lead dispatch` branches new worktrees from `origin/<base>`, refills freed
+slots continuously without waiting for slower sibling workers, stops the
+implementation agent at the PR, and runs `lead land <issue> --pr <pr>` under
+a repository land lock: auto-rebasing against `origin/<base>` when needed,
+re-checking the post-rebase head SHA, reviewing first, and finishing only when
+the review passed. Merge conflicts use a dedicated conflict-resolution retry
+budget (`DefaultMaxConflictAttempts = 2`) with rebase handoff. The implementer
+never judges or merges its own work (issue #298).
 
 `--override-guardrail` is the only human-only flag: it is the one way past the
 protected-file guardrail. An unattended agent must never pass it.

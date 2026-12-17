@@ -202,8 +202,10 @@ type Dispatcher struct {
 	// Notify receives blocked and all-done milestones (issue #189).
 	Notify notify.Notifier
 
-	mu   sync.Mutex
-	wake chan struct{}
+	mu       sync.Mutex
+	outMu    sync.Mutex
+	starting map[int]bool
+	wake     chan struct{}
 }
 
 func (d *Dispatcher) wakeCh() chan struct{} {
@@ -246,10 +248,12 @@ func (d *Dispatcher) Preflight(ctx context.Context) error {
 		return fmt.Errorf("dispatch: preflight: %w", err)
 	}
 	if missing := p.Missing(); len(missing) > 0 && d.Out != nil {
+		d.outMu.Lock()
 		fmt.Fprintln(d.Out, "dispatch: WARNING: repository is not fully protected; unattended merges are less safe (see `lead doctor`)")
 		for _, m := range missing {
 			fmt.Fprintln(d.Out, "  - "+m)
 		}
+		d.outMu.Unlock()
 	}
 	// Headless agents stop at the PR; `lead land` runs in this process
 	// (issue #298), so no PATH lookup of `lead` is required here.
@@ -278,19 +282,34 @@ func (d *Dispatcher) Once(ctx context.Context) (Report, error) {
 		skip[r.Issue] = true // settled this pass; a retry waits for the next one
 	}
 
+	picks, deferred, err := d.pickReady(ctx, opts, skip)
+	if err != nil {
+		return Report{}, err
+	}
+	rep.Deferred = deferred
+	rep.Results = append(rep.Results, d.runPool(ctx, opts, picks, opts.Parallel-len(running))...)
+	if ctx.Err() == nil {
+		d.print(rep)
+		d.notifyResults(rep)
+	}
+	return rep, nil
+}
+
+func (d *Dispatcher) pickReady(ctx context.Context, opts Options, skip map[int]bool) (picks []int, deferred []int, err error) {
 	ready, err := d.Gh.ListByLabel(ctx, opts.ReadyLabel)
 	if err != nil {
-		return Report{}, fmt.Errorf("dispatch: list %s issues: %w", opts.ReadyLabel, err)
+		return nil, nil, fmt.Errorf("dispatch: list %s issues: %w", opts.ReadyLabel, err)
 	}
 	ordered := d.orderReady(ctx, ready)
-	var picks []int
 	for _, s := range ordered {
 		if skip[s.Number] {
 			continue
 		}
-		w, ok, err := d.Store.Get(s.Number, "")
-		if err != nil {
-			return Report{}, fmt.Errorf("dispatch: %w", err)
+		d.mu.Lock()
+		w, ok, gerr := d.Store.Get(s.Number, "")
+		d.mu.Unlock()
+		if gerr != nil {
+			return nil, nil, fmt.Errorf("dispatch: %w", gerr)
 		}
 		if ok && w.Status == state.StatusBlocked {
 			if !d.reopenIfReadiedOnGitHub(ctx, s.Number, opts) {
@@ -301,18 +320,13 @@ func (d *Dispatcher) Once(ctx context.Context) (Report, error) {
 	}
 	for _, s := range ready {
 		if hasOpenBlocker(s) && !skip[s.Number] {
-			rep.Deferred = append(rep.Deferred, s.Number)
+			deferred = append(deferred, s.Number)
 		}
 	}
-	if len(rep.Deferred) > 0 {
+	if len(deferred) > 0 {
 		d.reportDependencyCycles(ctx, ready)
 	}
-	rep.Results = append(rep.Results, d.runPool(ctx, opts, picks, opts.Parallel-len(running))...)
-	if ctx.Err() == nil {
-		d.print(rep)
-		d.notifyResults(rep)
-	}
-	return rep, nil
+	return picks, deferred, nil
 }
 
 // notifyResults reports blocked issues and the all-done milestone
@@ -332,8 +346,15 @@ func (d *Dispatcher) notifyResults(rep Report) {
 	if len(rep.Results) == 0 || len(rep.Running) != 0 || len(rep.Deferred) != 0 {
 		return
 	}
+	d.notifyAllDone(rep.Results)
+}
+
+func (d *Dispatcher) notifyAllDone(results []Result) {
+	if d.Notify == nil || len(results) == 0 {
+		return
+	}
 	completed, blocked := 0, 0
-	for _, r := range rep.Results {
+	for _, r := range results {
 		switch r.Outcome {
 		case OutcomeCompleted:
 			completed++
@@ -512,7 +533,9 @@ func (d *Dispatcher) commentCycle(ctx context.Context, cycle []int) {
 	}
 	fmt.Fprintf(&path, "#%d", cycle[0])
 	if d.Out != nil {
+		d.outMu.Lock()
 		fmt.Fprintf(d.Out, "dispatch: dependency cycle detected: %s\n", path.String())
+		d.outMu.Unlock()
 	}
 	body := fmt.Sprintf(`lead dispatch: blocked-by 依存が循環しているため、この Issue は deferred のまま dispatch されません。
 
@@ -580,6 +603,10 @@ func (d *Dispatcher) runPool(ctx context.Context, opts Options, picks []int, slo
 // ones have PID cleared and go through the normal evaluation (closed →
 // cleanup, open → failed attempt).
 func (d *Dispatcher) reconnect(ctx context.Context, opts Options) ([]Running, []Result, error) {
+	return d.reconnectExcluding(ctx, opts, nil)
+}
+
+func (d *Dispatcher) reconnectExcluding(ctx context.Context, opts Options, exclude map[int]bool) ([]Running, []Result, error) {
 	repoRoot, err := d.Git.RepoRoot(opts.WorkDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dispatch: %w", err)
@@ -594,7 +621,7 @@ func (d *Dispatcher) reconnect(ctx context.Context, opts Options) ([]Running, []
 	var running []Running
 	var settled []Result
 	for _, w := range all {
-		if w.PID <= 0 || w.Part != "" || RepoKey(w.Repository) != key {
+		if w.PID <= 0 || w.Part != "" || RepoKey(w.Repository) != key || exclude[w.Issue] {
 			continue
 		}
 		if d.alive(w.PID) {
@@ -654,22 +681,174 @@ func RepoKey(origin string) string {
 	return origin
 }
 
-// Loop repeats Once every interval until ctx is cancelled. Agents already
-// running are not killed on cancel (RFC §7: closing the inbox must not kill
-// work); Once returns only after its own batch has finished.
+// Loop runs a continuous worker pool up to Parallel slots until ctx is
+// cancelled. Unlike Once, which waits for an entire batch to finish, Loop
+// immediately re-polls and refills freed slots whenever any worker completes,
+// so long-running issues never block newly ready or unblocked issues. Agents
+// already running are not killed on cancel (RFC §7).
 func (d *Dispatcher) Loop(ctx context.Context, interval time.Duration) error {
+	opts := d.Opts.withDefaults()
+	if opts.LedgerPath == "" {
+		opts.LedgerPath = ledger.Path(d.Store.Path)
+	}
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
+
+	var (
+		wg             sync.WaitGroup
+		activeMu       sync.Mutex
+		active         = map[int]bool{}
+		pendingResults []Result
+		cycleByIssue   = map[int]Result{}
+		slotFreed      = make(chan struct{}, 1)
+	)
+
+	waitWorkers := func() {
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+
 	for {
-		if _, err := d.Once(ctx); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return nil
 		}
 		select {
-		case <-ctx.Done():
+		case <-slotFreed:
+		default:
+		}
+
+		activeMu.Lock()
+		activeSnapshot := make(map[int]bool, len(active))
+		for n := range active {
+			activeSnapshot[n] = true
+		}
+		workerSettled := pendingResults
+		pendingResults = nil
+		activeMu.Unlock()
+
+		running, reconnectedSettled, err := d.reconnectExcluding(ctx, opts, activeSnapshot)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			waitWorkers()
+			return err
+		}
+
+		newlySettled := append(reconnectedSettled, workerSettled...)
+		skip := make(map[int]bool, len(activeSnapshot)+len(running)+len(newlySettled))
+		for n := range activeSnapshot {
+			skip[n] = true
+		}
+		for _, r := range running {
+			skip[r.Issue] = true
+		}
+		for _, r := range newlySettled {
+			skip[r.Issue] = true
+		}
+
+		picks, deferred, err := d.pickReady(ctx, opts, skip)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			waitWorkers()
+			return err
+		}
+
+		activeMu.Lock()
+		used := len(active) + len(running)
+		avail := opts.Parallel - used
+		var toStart []int
+		for _, n := range picks {
+			if avail <= 0 {
+				break
+			}
+			if active[n] {
+				continue
+			}
+			active[n] = true
+			toStart = append(toStart, n)
+			avail--
+		}
+		activeMu.Unlock()
+
+		for _, n := range toStart {
+			if ctx.Err() != nil {
+				activeMu.Lock()
+				delete(active, n)
+				activeMu.Unlock()
+				continue
+			}
+			wg.Add(1)
+			go func(issue int) {
+				defer wg.Done()
+				res := d.runOne(ctx, opts, issue)
+				activeMu.Lock()
+				delete(active, issue)
+				if ctx.Err() == nil {
+					pendingResults = append(pendingResults, res)
+				}
+				activeMu.Unlock()
+				select {
+				case slotFreed <- struct{}{}:
+				default:
+				}
+			}(n)
+		}
+
+		if ctx.Err() != nil {
 			return nil
+		}
+
+		activeMu.Lock()
+		activeCount := len(active)
+		activeMu.Unlock()
+
+		if len(newlySettled) > 0 || (activeCount == 0 && (len(running) > 0 || len(deferred) > 0)) {
+			d.print(Report{Results: newlySettled, Running: running, Deferred: deferred})
+		} else if activeCount == 0 && len(running) == 0 && len(deferred) == 0 {
+			d.print(Report{})
+		}
+		for _, r := range newlySettled {
+			if r.Outcome == OutcomeBlocked && d.Notify != nil {
+				_ = d.Notify.Notify(fmt.Sprintf("lead: #%d blocked", r.Issue), r.Err.Error())
+			}
+			cycleByIssue[r.Issue] = r
+		}
+		if activeCount == 0 && len(running) == 0 && len(deferred) == 0 && len(cycleByIssue) > 0 {
+			allResults := make([]Result, 0, len(cycleByIssue))
+			for _, r := range cycleByIssue {
+				allResults = append(allResults, r)
+			}
+			d.notifyAllDone(allResults)
+			cycleByIssue = map[int]Result{}
+		}
+
+		select {
+		case <-slotFreed:
+			continue
+		default:
+		}
+
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-slotFreed:
+			timer.Stop()
 		case <-d.wakeCh():
-		case <-time.After(interval):
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }
@@ -713,16 +892,37 @@ func (d *Dispatcher) runOne(ctx context.Context, opts Options, number int) (res 
 		slug = git.RepoSlug(origin)
 	}
 	activeAgent := opts.Agent
+	d.mu.Lock()
+	if d.starting == nil {
+		d.starting = map[int]bool{}
+	}
+	if d.starting[number] {
+		d.mu.Unlock()
+		res.Outcome, res.Err = OutcomeError, fmt.Errorf("#%d: already starting", number)
+		return res
+	}
+	d.starting[number] = true
+	prevWf, hadPrev, _ := d.Store.Get(number, "")
+	d.mu.Unlock()
 	defer func() {
 		// On cancellation reconnect owns the record only while the PID is
 		// still in the state file. evaluate's failure path clears the PID,
 		// and then this defer is the only place the attempt can be recorded.
 		if ctx.Err() != nil {
-			if w, ok, err := d.Store.Get(number, ""); err == nil && ok && w.PID > 0 {
+			d.mu.Lock()
+			w, ok, err := d.Store.Get(number, "")
+			d.mu.Unlock()
+			if err == nil && ok && w.PID > 0 {
+				d.mu.Lock()
+				delete(d.starting, number)
+				d.mu.Unlock()
 				return
 			}
 		}
 		d.recordRun(opts, number, started, activeAgent, repo, res)
+		d.mu.Lock()
+		delete(d.starting, number)
+		d.mu.Unlock()
 	}()
 
 	iss, err := d.Gh.View(ctx, number)
@@ -735,12 +935,9 @@ func (d *Dispatcher) runOne(ctx context.Context, opts Options, number int) (res 
 		return res
 	}
 
-	d.mu.Lock()
-	prevWf, hadPrev, _ := d.Store.Get(number, "")
 	start, err := workflow.Start(ctx, d.Git, d.Store, workflow.StartOptions{
-		Issue: iss, Mode: state.ModeImplement, Worktree: "auto", WorkDir: opts.WorkDir,
+		Issue: iss, Mode: state.ModeImplement, Worktree: "auto", WorkDir: opts.WorkDir, StoreLock: &d.mu,
 	})
-	d.mu.Unlock()
 	if err != nil {
 		res.Outcome, res.Err = OutcomeError, err
 		return res
@@ -796,7 +993,9 @@ func (d *Dispatcher) runOne(ctx context.Context, opts Options, number int) (res 
 			tail := logtail.Tail(logPath, BlockedLogLines, BlockedLogBytes)
 			if IsQuotaError(waitErr, tail) {
 				if d.Out != nil {
+					d.outMu.Lock()
 					fmt.Fprintf(d.Out, "#%d: %s hit quota/rate limit, failing over to %s\n", number, curAgent, agents[idx+1])
+					d.outMu.Unlock()
 				}
 				continue
 			}
@@ -879,20 +1078,23 @@ func (d *Dispatcher) evaluate(ctx context.Context, opts Options, number int, rep
 	}
 	if viewErr == nil && strings.EqualFold(after.State, "CLOSED") {
 		d.mu.Lock()
-		defer d.mu.Unlock()
 		if w, ok, gerr := d.Store.Get(number, ""); gerr == nil && ok {
 			if w.Attempts > 0 {
 				res.Attempts = w.Attempts + 1
 			}
 			res.ConflictRecoveries = w.ConflictAttempts
 		}
+		d.mu.Unlock()
 		if worktree != "" {
 			if err := d.Git.WorktreeRemove(repoRoot, worktree, true); err != nil {
 				res.Outcome, res.Err = OutcomeError, fmt.Errorf("#%d: closed, but worktree cleanup failed: %w", number, err)
 				return res
 			}
 		}
-		if _, err := d.Store.Delete(number, ""); err != nil {
+		d.mu.Lock()
+		_, err := d.Store.Delete(number, "")
+		d.mu.Unlock()
+		if err != nil {
 			res.Outcome, res.Err = OutcomeError, err
 			return res
 		}
@@ -1117,6 +1319,8 @@ func (d *Dispatcher) print(rep Report) {
 	if d.Out == nil {
 		return
 	}
+	d.outMu.Lock()
+	defer d.outMu.Unlock()
 	for _, r := range rep.Running {
 		fmt.Fprintf(d.Out, "#%d running (pid %d, reconnected)\n", r.Issue, r.PID)
 	}
