@@ -681,3 +681,320 @@ func TestReview_ScenarioHarnessErrorWritesErrorScore(t *testing.T) {
 		t.Errorf("comment lacks the error marker:\n%s", gh.PRComments[0].Body)
 	}
 }
+
+func TestAnalyzeDiff_StatsAndTamperingSignals(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git a/pkg/app.go b/pkg/app.go",
+		"index 1111111..2222222 100644",
+		"--- a/pkg/app.go",
+		"+++ b/pkg/app.go",
+		"@@ -1,3 +1,5 @@",
+		" package pkg",
+		"-func old() {}",
+		"+func new1() {}",
+		"+func new2() {}",
+		"diff --git a/pkg/deleted_test.go b/pkg/deleted_test.go",
+		"deleted file mode 100644",
+		"index 1111111..0000000",
+		"--- a/pkg/deleted_test.go",
+		"+++ /dev/null",
+		"@@ -1,3 +0,0 @@",
+		"-package pkg",
+		"-func TestDeletedFile(t *testing.T) {}",
+		"diff --git a/pkg/app_test.go b/pkg/app_test.go",
+		"index 1111111..2222222 100644",
+		"--- a/pkg/app_test.go",
+		"+++ b/pkg/app_test.go",
+		"@@ -1,5 +1,6 @@",
+		" package pkg",
+		"-func TestRemoved(t *testing.T) {",
+		"-	t.Fatal(\"boom\")",
+		"-}",
+		"+func TestSkipped(t *testing.T) {",
+		"+	t.Skip(\"flaky\")",
+		"+}",
+		"diff --git a/ui/app.spec.ts b/ui/app.spec.ts",
+		"index 1111111..2222222 100644",
+		"--- a/ui/app.spec.ts",
+		"+++ b/ui/app.spec.ts",
+		"@@ -1,2 +1,3 @@",
+		"+it.skip('works', () => {});",
+		"+xit('old', () => {});",
+		"diff --git a/py/test_mod.py b/py/test_mod.py",
+		"index 1111111..2222222 100644",
+		"--- a/py/test_mod.py",
+		"+++ b/py/test_mod.py",
+		"@@ -1,2 +1,3 @@",
+		"+@pytest.mark.skip(reason='wip')",
+	}, "\n") + "\n"
+
+	a := AnalyzeDiff(diff, 0)
+	if a.FilesChanged != 5 {
+		t.Errorf("FilesChanged = %d, want 5", a.FilesChanged)
+	}
+	if a.AddedLines != 8 {
+		t.Errorf("AddedLines = %d, want 8", a.AddedLines)
+	}
+	if a.RemovedLines != 6 {
+		t.Errorf("RemovedLines = %d, want 6", a.RemovedLines)
+	}
+	wantFiles := []string{"pkg/app.go", "pkg/deleted_test.go", "pkg/app_test.go", "ui/app.spec.ts", "py/test_mod.py"}
+	if !reflect.DeepEqual(a.Files, wantFiles) {
+		t.Errorf("Files = %v, want %v", a.Files, wantFiles)
+	}
+	joined := strings.Join(a.TamperingSignals, "\n")
+	for _, want := range []string{
+		"pkg/deleted_test.go",
+		"TestRemoved",
+		"t.Skip",
+		"it.skip",
+		"xit(",
+		"@pytest.mark.skip",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("TamperingSignals missing %q; got:\n%s", want, joined)
+		}
+	}
+}
+
+func TestAnalyzeDiff_DoesNotFlagNonTestCodeOrRewrittenSameTestFunc(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git a/internal/review/review.go b/internal/review/review.go",
+		"index 1111111..2222222 100644",
+		"--- a/internal/review/review.go",
+		"+++ b/internal/review/review.go",
+		"@@ -1,1 +1,2 @@",
+		"+var patterns = []string{\"t.Skip\", \".skip(\", \"@pytest.mark.skip\", \"xit(\"}",
+		"diff --git a/pkg/app_test.go b/pkg/app_test.go",
+		"index 1111111..2222222 100644",
+		"--- a/pkg/app_test.go",
+		"+++ b/pkg/app_test.go",
+		"@@ -1,3 +1,3 @@",
+		"-func TestKeep(t *testing.T) {",
+		"+func TestKeep(t *testing.T) { // updated",
+		" 	t.Helper()",
+		" }",
+	}, "\n") + "\n"
+
+	a := AnalyzeDiff(diff, 0)
+	if len(a.TamperingSignals) != 0 {
+		t.Errorf("unexpected TamperingSignals: %v", a.TamperingSignals)
+	}
+}
+
+func TestAnalyzeDiff_TruncatesGeneratedBeforeSourceAndTest(t *testing.T) {
+	sumDiff := strings.Join([]string{
+		"diff --git a/go.sum b/go.sum",
+		"index 1111111..2222222 100644",
+		"--- a/go.sum",
+		"+++ b/go.sum",
+		"@@ -1,1 +1,20 @@",
+		"+" + strings.Repeat("github.com/example/dep v1.0.0 h1:abc=\n+", 19) + "github.com/example/dep v1.0.0 h1:end=",
+	}, "\n") + "\n"
+	pbDiff := strings.Join([]string{
+		"diff --git a/api/msg.pb.go b/api/msg.pb.go",
+		"index 1111111..2222222 100644",
+		"--- a/api/msg.pb.go",
+		"+++ b/api/msg.pb.go",
+		"@@ -1,1 +1,10 @@",
+		"+" + strings.Repeat("var generatedLine int\n+", 9) + "var end int",
+	}, "\n") + "\n"
+	srcDiff := strings.Join([]string{
+		"diff --git a/internal/core.go b/internal/core.go",
+		"index 1111111..2222222 100644",
+		"--- a/internal/core.go",
+		"+++ b/internal/core.go",
+		"@@ -1,1 +1,2 @@",
+		"+func Core() int { return 42 }",
+	}, "\n") + "\n"
+	testDiff := strings.Join([]string{
+		"diff --git a/internal/core_test.go b/internal/core_test.go",
+		"index 1111111..2222222 100644",
+		"--- a/internal/core_test.go",
+		"+++ b/internal/core_test.go",
+		"@@ -1,1 +1,2 @@",
+		"+func TestCore(t *testing.T) {}",
+	}, "\n") + "\n"
+
+	// Put generated/lockfiles FIRST in the diff, with a budget that fits src+test
+	// (~350 bytes) but cannot fit go.sum or msg.pb.go.
+	full := sumDiff + pbDiff + srcDiff + testDiff
+	a := AnalyzeDiff(full, len(srcDiff)+len(testDiff)+100)
+	if !a.Truncated {
+		t.Fatal("Truncated = false, want true")
+	}
+	if !strings.Contains(a.BudgetDiff, "func Core() int { return 42 }") {
+		t.Errorf("BudgetDiff dropped source file:\n%s", a.BudgetDiff)
+	}
+	if !strings.Contains(a.BudgetDiff, "func TestCore(t *testing.T) {}") {
+		t.Errorf("BudgetDiff dropped test file:\n%s", a.BudgetDiff)
+	}
+	if strings.Contains(a.BudgetDiff, "github.com/example/dep") || strings.Contains(a.BudgetDiff, "var generatedLine int") {
+		t.Errorf("BudgetDiff should omit lockfile/generated contents before source/tests:\n%s", a.BudgetDiff)
+	}
+	if len(a.TruncatedFiles) != 2 {
+		t.Fatalf("TruncatedFiles = %+v, want 2 omitted files", a.TruncatedFiles)
+	}
+	if !strings.Contains(a.BudgetDiff, "go.sum") || !strings.Contains(a.BudgetDiff, "api/msg.pb.go") {
+		t.Errorf("BudgetDiff missing omitted files summary:\n%s", a.BudgetDiff)
+	}
+}
+
+func TestBuildPrompt_InjectsPreCheckAndBlockerAdvisoryFormat(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git a/pkg/foo_test.go b/pkg/foo_test.go",
+		"--- a/pkg/foo_test.go",
+		"+++ b/pkg/foo_test.go",
+		"@@ -1,1 +1,2 @@",
+		"+func TestX(t *testing.T) { t.Skip(\"skip\") }",
+	}, "\n") + "\n"
+	prompt, err := BuildPrompt(PromptInput{
+		Repository: "o/r",
+		PR:         7,
+		Issue:      ports.Issue{Number: 338, Title: "gate"},
+		PRBody:     "Closes #338",
+		Diff:       diff,
+	})
+	if err != nil {
+		t.Fatalf("BuildPrompt: %v", err)
+	}
+	for _, want := range []string{
+		"## Deterministic Pre-Check",
+		"pkg/foo_test.go",
+		"t.Skip",
+		"Blocker",
+		"### BLOCKERS",
+		"### ADVISORIES",
+		"- none",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestParseFindings_ExtractsBlockersAdvisoriesAndKeepsLegacyCompat(t *testing.T) {
+	structured := strings.Join([]string{
+		"## 所見",
+		"- 概要OK",
+		"",
+		"### BLOCKERS",
+		"- pkg/foo_test.go:10 added t.Skip without justification",
+		"- internal/auth.go:42 missing permission check",
+		"",
+		"### ADVISORIES",
+		"- consider extracting helper in pkg/bar.go",
+		"",
+		"VERDICT: needs-work",
+	}, "\n")
+	blockers, advisories := ParseFindings([]byte(structured))
+	wantB := []string{
+		"pkg/foo_test.go:10 added t.Skip without justification",
+		"internal/auth.go:42 missing permission check",
+	}
+	wantA := []string{"consider extracting helper in pkg/bar.go"}
+	if !reflect.DeepEqual(blockers, wantB) {
+		t.Errorf("blockers = %#v, want %#v", blockers, wantB)
+	}
+	if !reflect.DeepEqual(advisories, wantA) {
+		t.Errorf("advisories = %#v, want %#v", advisories, wantA)
+	}
+
+	noneCase := "### BLOCKERS\n- none\n\n### ADVISORIES\n- none\n\nVERDICT: pass\n"
+	b2, a2 := ParseFindings([]byte(noneCase))
+	if len(b2) != 0 || len(a2) != 0 {
+		t.Errorf("none case returned blockers=%v advisories=%v, want empty", b2, a2)
+	}
+
+	legacy := "## 所見\nLGTM\nVERDICT: pass\n"
+	b3, a3 := ParseFindings([]byte(legacy))
+	if len(b3) != 0 || len(a3) != 0 {
+		t.Errorf("legacy case returned blockers=%v advisories=%v, want empty", b3, a3)
+	}
+	if v, ok := ParseVerdict([]byte(legacy)); !ok || v != VerdictPass {
+		t.Errorf("legacy ParseVerdict = %q, %v; want pass, true", v, ok)
+	}
+}
+
+func TestReview_StoresFindingsStatsAndIncludesInComment(t *testing.T) {
+	gh := reviewGh()
+	gh.PrDiffs[7] = strings.Join([]string{
+		"diff --git a/pkg/foo_test.go b/pkg/foo_test.go",
+		"--- a/pkg/foo_test.go",
+		"+++ b/pkg/foo_test.go",
+		"@@ -1,1 +1,2 @@",
+		"+func TestX(t *testing.T) { t.Skip(\"skip\") }",
+	}, "\n") + "\n"
+	out := "### BLOCKERS\n- test skipped via t.Skip\n\n### ADVISORIES\n- rename variable\n\nVERDICT: needs-work"
+	r := newRunner(t, gh, &fakeAgent{out: []byte(out)})
+
+	res, err := r.Review(context.Background())
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	if len(res.Blockers) != 1 || res.Blockers[0] != "test skipped via t.Skip" {
+		t.Errorf("Blockers = %v", res.Blockers)
+	}
+	if len(res.Advisories) != 1 || res.Advisories[0] != "rename variable" {
+		t.Errorf("Advisories = %v", res.Advisories)
+	}
+	if res.DiffStats.FilesChanged != 1 || res.DiffStats.AddedLines != 1 {
+		t.Errorf("DiffStats = %+v", res.DiffStats)
+	}
+	if len(res.TamperingSignals) == 0 {
+		t.Errorf("TamperingSignals empty, want t.Skip signal")
+	}
+	comment := gh.PRComments[0].Body
+	if want := MarkerLine(testSHA, "needs-work", "0/0"); !strings.Contains(comment, want) {
+		t.Errorf("comment missing marker %q:\n%s", want, comment)
+	}
+	if !strings.Contains(comment, "BLOCKERS: 1") || !strings.Contains(comment, "ADVISORIES: 1") {
+		t.Errorf("comment missing blocker/advisory counts:\n%s", comment)
+	}
+}
+
+func TestReview_NonEmptyBlockerForcesNeedsWorkEvenIfVerdictPass(t *testing.T) {
+	gh := reviewGh()
+	out := "### BLOCKERS\n- critical regression\n\n### ADVISORIES\n- none\n\nVERDICT: pass"
+	r := newRunner(t, gh, &fakeAgent{out: []byte(out)})
+
+	res, err := r.Review(context.Background())
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	if res.Passed || res.Verdict != VerdictNeedsWork {
+		t.Fatalf("Result = %+v, want needs-work when BLOCKERS is non-empty", res)
+	}
+}
+
+func TestAnalyzeDiff_ShellSkipNowAndPackageLock(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git a/test/test_auth.sh b/test/test_auth.sh",
+		"--- a/test/test_auth.sh",
+		"+++ b/test/test_auth.sh",
+		"@@ -1,2 +1,1 @@",
+		"-test_login() { echo ok; }",
+		"diff --git a/pkg/sub_test.go b/pkg/sub_test.go",
+		"--- a/pkg/sub_test.go",
+		"+++ b/pkg/sub_test.go",
+		"@@ -1,1 +1,3 @@",
+		"+t.Skipf(\"wip %d\", 1)",
+		"+t.SkipNow()",
+		"diff --git a/package-lock.json b/package-lock.json",
+		"--- a/package-lock.json",
+		"+++ b/package-lock.json",
+		"@@ -1,1 +1,2 @@",
+		"+" + strings.Repeat("lock", 200),
+	}, "\n") + "\n"
+
+	a := AnalyzeDiff(diff, 650)
+	joined := strings.Join(a.TamperingSignals, "\n")
+	for _, want := range []string{"test_login", "t.Skipf", "t.SkipNow"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("TamperingSignals missing %q: %s", want, joined)
+		}
+	}
+	if !a.Truncated || len(a.TruncatedFiles) != 1 || a.TruncatedFiles[0].Path != "package-lock.json" {
+		t.Errorf("TruncatedFiles = %+v, want package-lock.json omitted", a.TruncatedFiles)
+	}
+}

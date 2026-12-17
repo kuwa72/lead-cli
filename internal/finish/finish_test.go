@@ -992,3 +992,73 @@ func TestRun_PrMergeConflictTriggersAutoRebaseAndRetriesOnce(t *testing.T) {
 	}
 }
 
+// issue #338: when a PR with a scenario is auto-rebased inside standalone
+// finish.Run, the old-SHA scenario pass must NOT be reused; finish must pause
+// for re-review at the new HEAD instead of merging.
+func TestRun_ScenarioPRAutoRebasedInFinishPausesForReReview(t *testing.T) {
+	path := t.TempDir() + "/wf.json"
+	wt := t.TempDir()
+	seedWithPR(t, path, state.Workflow{
+		Branch:   "issue/36-x",
+		Worktree: wt,
+	})
+	scenarioPath := scenario.Path(filepath.Dir(path), "o/r", 36)
+	if err := scenario.Save(scenarioPath, "## Steps\n1. `lead x` → exit 0\n"); err != nil {
+		t.Fatal(err)
+	}
+	newSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	gh := &conflictRecoverGh{
+		FakeGhClient: baseFake(),
+		prSeq: []ports.PRInfo{
+			{Number: 7, State: "OPEN", Mergeable: "CONFLICTING"},
+		},
+	}
+	// Old SHA had a passing scenario review, but PrHeadSHA returns the new rebased SHA.
+	gh.PRThread = []ports.Comment{{Body: "<!-- lead-review sha=" + testSHA + " verdict=pass scenarios=1/1 -->"}}
+	gh.PRHeadSHA = newSHA
+	rg := &fakeRebaseGit{}
+
+	res, err := Run(context.Background(), gh, &state.Store{Path: path}, 36, Options{
+		Merge: true, Close: true, Timeout: time.Minute, Sleep: noSleep, Git: rg,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v, want clean pause for re-review", err)
+	}
+	if res.Merged || len(gh.MergeCalls) != 0 {
+		t.Fatalf("merged after auto-rebase without re-review: res=%+v merges=%v", res, gh.MergeCalls)
+	}
+	if !strings.Contains(res.Message, "lead review") {
+		t.Errorf("message = %q, want re-review guidance", res.Message)
+	}
+	if len(gh.Comments) != 1 || !strings.Contains(gh.Comments[0].Body, "lead review") {
+		t.Errorf("pause comment = %+v, want re-review explanation on issue", gh.Comments)
+	}
+}
+
+func TestRun_ScenarioPRAutoRebasedEvenWithStaleHeadReadPausesForReReview(t *testing.T) {
+	path := t.TempDir() + "/wf.json"
+	wt := t.TempDir()
+	seedWithPR(t, path, state.Workflow{
+		Branch:   "issue/36-x",
+		Worktree: wt,
+	})
+	scenarioPath := scenario.Path(filepath.Dir(path), "o/r", 36)
+	if err := scenario.Save(scenarioPath, "## Steps\n1. `lead x` → exit 0\n"); err != nil {
+		t.Fatal(err)
+	}
+	gh := baseFake()
+	gh.PR = ports.PRInfo{Number: 7, State: "OPEN", Mergeable: "CONFLICTING"}
+	gh.PRThread = []ports.Comment{{Body: "<!-- lead-review sha=" + testSHA + " verdict=pass scenarios=1/1 -->"}}
+	rg := &fakeRebaseGit{}
+
+	res, err := Run(context.Background(), gh, &state.Store{Path: path}, 36, Options{
+		Merge: true, Close: true, Timeout: time.Minute, Sleep: noSleep, Git: rg,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v, want clean pause for re-review", err)
+	}
+	if res.Merged || len(gh.MergeCalls) != 0 {
+		t.Fatalf("merged after auto-rebase without re-review: res=%+v merges=%v", res, gh.MergeCalls)
+	}
+}
+

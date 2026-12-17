@@ -44,6 +44,10 @@ const (
 // ErrScenariosFailed reports at least one failed scenario (CLI exit 1).
 var ErrScenariosFailed = errors.New("scenario: some scenarios failed")
 
+// ErrWorktreePolluted reports that running the scenario modified, created, or
+// deleted files in the repository worktree outside .lead-scenario.
+var ErrWorktreePolluted = errors.New("scenario: worktree polluted during scenario run")
+
 // DefaultExecTimeout caps one generated-test run so a hanging test cannot
 // block the caller forever.
 const DefaultExecTimeout = 10 * time.Minute
@@ -329,12 +333,23 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("scenario: %w", err)
 	}
+	beforeStatus, isGit, statusErr := gitStatusMap(opts.WorkDir)
+	if statusErr != nil {
+		return Result{}, fmt.Errorf("scenario: pre-run git status: %w", statusErr)
+	}
+
 	logPath := filepath.Join(opts.LogDir, fmt.Sprintf("scenario-%d-%s.log", opts.Issue, stamp))
 	if _, err := r.Agent.Run(ctx, opts.WorkDir, argv, logPath); err != nil {
+		if isGit {
+			_ = checkAndCleanWorktree(opts.WorkDir, beforeStatus)
+		}
 		return Result{LogPath: logPath}, fmt.Errorf("scenario: agent failed (log: %s): %w", logPath, err)
 	}
 
 	if _, err := os.Stat(filepath.Join(outDir, runnerFile)); err != nil {
+		if isGit {
+			_ = checkAndCleanWorktree(opts.WorkDir, beforeStatus)
+		}
 		return Result{LogPath: logPath}, fmt.Errorf("scenario: agent produced no %s (log: %s)", runnerFile, logPath)
 	}
 	dest := filepath.Join(opts.WorkDir, workDirName)
@@ -349,11 +364,19 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 	}
 
 	out, runErr := runRunner(ctx, opts.WorkDir, opts.ExecTimeout)
+	_ = os.RemoveAll(dest)
+	var pollutionErr error
+	if isGit {
+		pollutionErr = checkAndCleanWorktree(opts.WorkDir, beforeStatus)
+	}
 	if ctx.Err() == context.Canceled {
 		return Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath}, fmt.Errorf("scenario: interrupted: %w", ctx.Err())
 	}
 	if errors.Is(runErr, context.DeadlineExceeded) {
 		return Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath}, fmt.Errorf("scenario: generated tests timed out after %s", execTimeout(opts.ExecTimeout))
+	}
+	if pollutionErr != nil {
+		return Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath}, pollutionErr
 	}
 	var exitErr *exec.ExitError
 	if runErr != nil && !errors.As(runErr, &exitErr) {
@@ -380,6 +403,114 @@ func execTimeout(d time.Duration) time.Duration {
 		return DefaultExecTimeout
 	}
 	return d
+}
+
+// gitStatusMap returns the `git status --porcelain` map (path -> XY status)
+// for workDir, excluding .lead-scenario. Non-git directories return isGit=false
+// with nil error so standalone temp-dir runs skip safely.
+func gitStatusMap(workDir string) (map[string]string, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	chk := exec.CommandContext(ctx, "git", "-C", workDir, "rev-parse", "--is-inside-work-tree")
+	out, err := chk.Output()
+	if err != nil || strings.TrimSpace(string(out)) != "true" {
+		return nil, false, nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", workDir, "status", "--porcelain", "-z", "-uall")
+	raw, err := cmd.Output()
+	if err != nil {
+		return nil, true, fmt.Errorf("git status: %w", err)
+	}
+	m := parseGitStatusPorcelainZ(raw)
+	return m, true, nil
+}
+
+func parseGitStatusPorcelainZ(raw []byte) map[string]string {
+	m := map[string]string{}
+	parts := strings.Split(string(raw), "\x00")
+	for i := 0; i < len(parts); i++ {
+		tok := parts[i]
+		if len(tok) < 4 {
+			continue
+		}
+		status := tok[:2]
+		path := filepath.ToSlash(tok[3:])
+		if !isIgnoredScenarioPath(path) {
+			m[path] = status
+		}
+		if tok[0] == 'R' || tok[0] == 'C' || tok[1] == 'R' || tok[1] == 'C' {
+			if i+1 < len(parts) {
+				i++
+				orig := filepath.ToSlash(parts[i])
+				if orig != "" && !isIgnoredScenarioPath(orig) {
+					m[orig] = status
+				}
+			}
+		}
+	}
+	return m
+}
+
+func isIgnoredScenarioPath(slashPath string) bool {
+	return slashPath == workDirName || strings.HasPrefix(slashPath, workDirName+"/")
+}
+
+func checkAndCleanWorktree(workDir string, before map[string]string) error {
+	after, isGit, err := gitStatusMap(workDir)
+	if !isGit {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: post-run status failed: %v", ErrWorktreePolluted, err)
+	}
+	seen := map[string]bool{}
+	var polluted []string
+	for p := range after {
+		if after[p] != before[p] {
+			seen[p] = true
+			polluted = append(polluted, p)
+		}
+	}
+	for p := range before {
+		if !seen[p] && after[p] != before[p] {
+			polluted = append(polluted, p)
+		}
+	}
+	if len(polluted) == 0 {
+		return nil
+	}
+	sort.Strings(polluted)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, p := range polluted {
+		if before[p] != "" {
+			continue
+		}
+		if after[p] == "??" {
+			target := filepath.Join(workDir, filepath.FromSlash(p))
+			_ = os.RemoveAll(target)
+			pruneEmptyParents(workDir, filepath.Dir(target))
+			continue
+		}
+		_ = exec.CommandContext(ctx, "git", "-C", workDir, "reset", "-q", "HEAD", "--", p).Run()
+		_ = exec.CommandContext(ctx, "git", "-C", workDir, "checkout", "--", p).Run()
+	}
+	return fmt.Errorf("%w: %s", ErrWorktreePolluted, strings.Join(polluted, ", "))
+}
+
+func pruneEmptyParents(root, dir string) {
+	cleanRoot := filepath.Clean(root)
+	for {
+		cleanDir := filepath.Clean(dir)
+		if cleanDir == cleanRoot || !strings.HasPrefix(cleanDir, cleanRoot+string(filepath.Separator)) {
+			return
+		}
+		if err := os.Remove(cleanDir); err != nil {
+			return
+		}
+		dir = filepath.Dir(cleanDir)
+	}
 }
 
 // runRunner executes the generated runner in its own process group so a

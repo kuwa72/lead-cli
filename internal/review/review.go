@@ -84,6 +84,9 @@ type Options struct {
 	// <StateDir>/scenarios/<owner>_<repo>/<issue>.md (issue #277).
 	// Empty means no scenario: the review is diff-only (SCENARIOS: 0/0).
 	StateDir string
+	// MaxDiffBytes caps the PR diff size passed in the prompt; 0 defaults
+	// to DefaultMaxDiffBytes.
+	MaxDiffBytes int
 }
 
 // Runner wires the ports together.
@@ -111,10 +114,14 @@ type Result struct {
 	ScenariosTotal  int
 	// ScenarioError is true when the scenario harness itself failed; the
 	// marker then carries scenarios=error so finish fails closed.
-	ScenarioError bool
-	Output        string
-	LogPath       string
-	Message       string
+	ScenarioError    bool
+	Output           string
+	LogPath          string
+	Message          string
+	Blockers         []string
+	Advisories       []string
+	DiffStats        DiffStats
+	TamperingSignals []string
 }
 
 // Review gathers the PR/issue/CI context, runs the independent reviewer,
@@ -164,14 +171,17 @@ func (r *Runner) Review(ctx context.Context) (Result, error) {
 		return Result{}, fmt.Errorf("review: PR #%d: checks: %w", pr, err)
 	}
 
+	analysis := AnalyzeDiff(diff, r.Opts.MaxDiffBytes)
 	prompt, err := BuildPrompt(PromptInput{
-		Repository: r.Opts.Repository,
-		PR:         pr,
-		Issue:      issue,
-		PRBody:     body,
-		Diff:       diff,
-		Checks:     checks,
-		Scenario:   r.scenarioText(issueNumber),
+		Repository:   r.Opts.Repository,
+		PR:           pr,
+		Issue:        issue,
+		PRBody:       body,
+		Diff:         diff,
+		Checks:       checks,
+		Scenario:     r.scenarioText(issueNumber),
+		MaxDiffBytes: r.Opts.MaxDiffBytes,
+		DiffAnalysis: &analysis,
 	})
 	if err != nil {
 		return Result{}, err
@@ -201,7 +211,18 @@ func (r *Runner) Review(ctx context.Context) (Result, error) {
 	defer cleanup()
 	logPath := filepath.Join(r.Opts.LogDir, fmt.Sprintf("review-%d-%s.log", pr, stamp))
 	out, runErr := r.Agent.Run(ctx, runDir, argv, logPath)
-	res := Result{PR: pr, Issue: issueNumber, HeadSHA: headSHA, Output: string(out), LogPath: logPath}
+	blockers, advisories := ParseFindings(out)
+	res := Result{
+		PR:               pr,
+		Issue:            issueNumber,
+		HeadSHA:          headSHA,
+		Output:           string(out),
+		LogPath:          logPath,
+		Blockers:         blockers,
+		Advisories:       advisories,
+		DiffStats:        analysis.DiffStats,
+		TamperingSignals: analysis.TamperingSignals,
+	}
 	if runErr != nil {
 		res.Message = fmt.Sprintf("review: agent failed for PR #%d (log: %s)", pr, logPath)
 		return res, fmt.Errorf("review: PR #%d: %w", pr, runErr)
@@ -228,7 +249,7 @@ func (r *Runner) Review(ctx context.Context) (Result, error) {
 	}
 	res.Verdict = verdict
 	res.ScenariosPassed, res.ScenariosTotal = passed, total
-	res.Passed = verdict == VerdictPass && scErr == nil && (total == 0 || passed == total)
+	res.Passed = verdict == VerdictPass && len(blockers) == 0 && scErr == nil && (total == 0 || passed == total)
 	if !res.Passed && verdict == VerdictPass {
 		res.Verdict = VerdictNeedsWork
 	}
@@ -419,9 +440,17 @@ func CommentBody(res Result) string {
 	if res.ScenarioError {
 		score = "error"
 	}
-	return fmt.Sprintf("%s\n## lead review: PR #%d\n\nVERDICT: %s\nSCENARIOS: %s\n\n%s",
+	precheck := fmt.Sprintf("%d files (+%d/-%d), tampering_signals=%d",
+		res.DiffStats.FilesChanged, res.DiffStats.AddedLines, res.DiffStats.RemovedLines, len(res.TamperingSignals))
+	if res.DiffStats.Truncated {
+		precheck += ", diff_truncated=true"
+	}
+	return fmt.Sprintf("%s\n## lead review: PR #%d\n\nVERDICT: %s\nSCENARIOS: %s\nBLOCKERS: %d | ADVISORIES: %d\nPRECHECK: %s\n\n%s",
 		MarkerLine(res.HeadSHA, res.Verdict, score),
-		res.PR, res.Verdict, score, strings.TrimRight(res.Output, "\n"))
+		res.PR, res.Verdict, score,
+		len(res.Blockers), len(res.Advisories),
+		precheck,
+		strings.TrimRight(res.Output, "\n"))
 }
 
 // MarkerLine renders the marker finish reads back:
@@ -553,7 +582,14 @@ type PromptInput struct {
 	Checks     []ports.PRCheck
 	// Scenario is the issue's scenario; the reviewer sees what the
 	// generated tests check (issue #277).
-	Scenario string
+	Scenario     string
+	MaxDiffBytes int
+	DiffAnalysis *DiffAnalysis
+}
+
+type promptData struct {
+	PromptInput
+	Analysis DiffAnalysis
 }
 
 const promptTemplate = `あなたは独立レビュアーです。実装セッションとは別のプロセスとして、PRを審査します。
@@ -586,8 +622,16 @@ const promptTemplate = `あなたは独立レビュアーです。実装セッ�
 シナリオの生成テストは lead が PR head で別途実行する。あなたは diff の所見に集中し、
 シナリオの合否を覆さないこと。
 {{end}}
+## Deterministic Pre-Check
+- 変更ファイル数: {{.Analysis.FilesChanged}} (追加 +{{.Analysis.AddedLines}} / 削除 -{{.Analysis.RemovedLines}})
+- 変更ファイル: {{if .Analysis.Files}}{{range $i, $f := .Analysis.Files}}{{if $i}}, {{end}}{{$f}}{{end}}{{else}}(なし){{end}}
+- diff 予算: {{if .Analysis.Truncated}}上限超過のため {{.Analysis.KeptBytes}} / {{.Analysis.OriginalBytes}} bytes に優先圧縮（省略 {{len .Analysis.TruncatedFiles}} 件）{{else}}全量掲載 ({{.Analysis.OriginalBytes}} bytes){{end}}
+- テスト改ざん兆候 (Tampering Signals):{{if .Analysis.TamperingSignals}}
+{{range .Analysis.TamperingSignals}}  - {{.}}
+{{end}}  -> 上記の改ざん兆候を必ず実コードで確認し、正当な理由のないテスト削除・スキップ導入であれば Blocker として ` + "`### BLOCKERS`" + ` に記録し ` + "`VERDICT: needs-work`" + ` とすること。{{else}} - none{{end}}
+
 ### PR diff
-{{.Diff}}
+{{.Analysis.BudgetDiff}}
 
 ## 審査観点（固定チェックリスト）
 各観点について OK / 問題あり を明記し、問題にはファイル・行・根拠を示すこと。
@@ -603,6 +647,12 @@ const promptTemplate = `あなたは独立レビュアーです。実装セッ�
 
 ## 出力形式
 - Markdown で所見を書く。前後に説明文を付けない。
+- 所見の中に必ず次の2つのセクションを含めること（該当事項が無い場合は ` + "`- none`" + ` のみ記載）:
+### BLOCKERS
+- none
+### ADVISORIES
+- none
+- ` + "`### BLOCKERS`" + ` に1件以上記載した場合は、最終行を必ず ` + "`VERDICT: needs-work`" + ` にすること。
 - 最終行を必ず次のどちらか一方だけにすること。空白やコードフェンスを付けない。
 VERDICT: pass
 VERDICT: needs-work
@@ -617,12 +667,18 @@ func BuildPrompt(in PromptInput) (string, error) {
 	if strings.TrimSpace(in.Repository) == "" {
 		in.Repository = "local"
 	}
+	var analysis DiffAnalysis
+	if in.DiffAnalysis != nil {
+		analysis = *in.DiffAnalysis
+	} else {
+		analysis = AnalyzeDiff(in.Diff, in.MaxDiffBytes)
+	}
 	tpl, err := template.New("review").Parse(promptTemplate)
 	if err != nil {
 		return "", err
 	}
 	var sb strings.Builder
-	if err := tpl.Execute(&sb, in); err != nil {
+	if err := tpl.Execute(&sb, promptData{PromptInput: in, Analysis: analysis}); err != nil {
 		return "", err
 	}
 	return sb.String(), nil
