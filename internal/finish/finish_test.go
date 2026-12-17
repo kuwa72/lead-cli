@@ -614,6 +614,42 @@ func TestMergeOutcome_BlockedIsNotCompleted(t *testing.T) {
 	}
 }
 
+func TestRun_RecordsGuardrailAndScenarioFailureReasons(t *testing.T) {
+	path := t.TempDir() + "/wf.json"
+	ledgerPath := t.TempDir() + "/runs.jsonl"
+	seedWithPR(t, path, state.Workflow{})
+	fake := baseFake()
+	fake.Files = []string{"AGENTS.md"}
+
+	if _, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+		Merge: true, Timeout: time.Minute, Sleep: noSleep, LedgerPath: ledgerPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fake2 := baseFake()
+	fake2.PRThread = []ports.Comment{{Body: "<!-- lead-review sha=" + testSHA + " verdict=pass scenarios=1/2 -->"}}
+	if _, err := Run(context.Background(), fake2, &state.Store{Path: path}, 36, Options{
+		Merge: true, Timeout: time.Minute, Sleep: noSleep, LedgerPath: ledgerPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	recs, err := ledger.Read(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("records = %d, want 2", len(recs))
+	}
+	if recs[0].FailureReason != ledger.FailureGuardrail {
+		t.Errorf("rec[0].FailureReason = %q, want %q", recs[0].FailureReason, ledger.FailureGuardrail)
+	}
+	if recs[1].FailureReason != ledger.FailureScenarioFail {
+		t.Errorf("rec[1].FailureReason = %q, want %q", recs[1].FailureReason, ledger.FailureScenarioFail)
+	}
+}
+
 // issue #278: a scenario score recorded by `lead review` gates the merge
 // even when the diff review passed.
 func TestRun_ScenarioFailureStops(t *testing.T) {

@@ -644,19 +644,21 @@ touches $HOME. Repository issue labels are kept.`,
 
 	statsCmd := &cobra.Command{
 		Use:   "stats",
-		Short: "Aggregate recorded runs (success rate, duration)",
-		Long: `Aggregate the run history (issue #274).
+		Short: "Aggregate recorded runs (success rate, first-pass, failures, usage)",
+		Long: `Aggregate the run history (issue #274, #339).
 
 dispatch appends one line per run to ` + "`runs.jsonl`" + ` next to the state
 file; workflows.json only holds live work. stats reports this repository's
-runs, completed, failed, awaiting human, median duration, and
-success rate (completed / runs). --json prints the same numbers for
-scripts (success_rate is a ratio, median_duration_seconds is a number).`,
+runs, completed, failed, awaiting human, success rate, first-pass rate,
+median duration, per-agent breakdown, failure taxonomy, and usage metrics.
+--json prints the same numbers for scripts; --suggest adds deterministic
+harness improvement recommendations.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runStats(cmd, deps)
 		},
 	}
 	statsCmd.Flags().Bool("json", false, "machine-readable output")
+	statsCmd.Flags().Bool("suggest", false, "print deterministic harness improvement suggestions")
 
 	cleanCmd := &cobra.Command{
 		Use:   "clean <issue-number>",
@@ -1921,9 +1923,10 @@ func launchAgent(out io.Writer, res workflow.StartResult, agentName string, iss 
 	return err
 }
 
-// runStats implements `lead stats`: aggregate the run history (issue #274).
+// runStats implements `lead stats`: aggregate the run history (issue #274, #339).
 func runStats(cmd *cobra.Command, deps Deps) error {
 	asJSON, _ := cmd.Flags().GetBool("json")
+	suggest, _ := cmd.Flags().GetBool("suggest")
 	recs, err := ledger.Read(ledger.Path(deps.stateFile()))
 	if err != nil {
 		return err
@@ -1937,7 +1940,21 @@ func runStats(cmd *cobra.Command, deps Deps) error {
 	s := ledger.Aggregate(ledger.ForRepo(recs, repo))
 	out := cmd.OutOrStdout()
 	if asJSON {
-		raw, err := json.MarshalIndent(s, "", "  ")
+		var payload any = s
+		if suggest {
+			suggestions := ledger.Suggest(s)
+			if suggestions == nil {
+				suggestions = []ledger.Suggestion{}
+			}
+			payload = struct {
+				ledger.Stats
+				Suggestions []ledger.Suggestion `json:"suggestions"`
+			}{
+				Stats:       s,
+				Suggestions: suggestions,
+			}
+		}
+		raw, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
 			return err
 		}
@@ -1949,6 +1966,17 @@ func runStats(cmd *cobra.Command, deps Deps) error {
 		return nil
 	}
 	fmt.Fprintln(out, s.String())
+	if suggest {
+		suggestions := ledger.Suggest(s)
+		fmt.Fprintln(out, "suggestions:")
+		if len(suggestions) == 0 {
+			fmt.Fprintln(out, "  none (no recurring harness issues detected)")
+		} else {
+			for _, sg := range suggestions {
+				fmt.Fprintf(out, "  [%s] %s -> %s\n", sg.Category, sg.Metric, sg.Action)
+			}
+		}
+	}
 	return nil
 }
 
@@ -2585,14 +2613,16 @@ func runPostmerge(cmd *cobra.Command, deps Deps, raw string) error {
 	}
 	if res.Passed || res.SmokeFailed {
 		outcome := ledger.OutcomeCompleted
+		failureReason := ""
 		if res.SmokeFailed {
 			outcome = ledger.OutcomePostMergeFailed
+			failureReason = ledger.FailurePostMergeRevert
 		}
 		if aerr := ledger.Append(ledger.Path(deps.stateFile()), ledger.Record{
 			Repo:  git.RepoSlug(w.Repository),
 			Issue: number, Phase: ledger.PhaseMerge, PR: pr,
 			StartedAt: started, EndedAt: time.Now(),
-			Outcome: outcome, RevertOf: res.RevertOf,
+			Outcome: outcome, RevertOf: res.RevertOf, FailureReason: failureReason,
 		}); aerr != nil {
 			fmt.Fprintf(cmd.ErrOrStderr(), "postmerge: ledger: %v\n", aerr)
 		}

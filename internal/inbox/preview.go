@@ -10,21 +10,27 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/kuwa72/lead-cli/internal/ledger"
+	"github.com/kuwa72/lead-cli/internal/logtail"
 	"github.com/kuwa72/lead-cli/internal/ports"
+	"github.com/kuwa72/lead-cli/internal/review"
 	"github.com/kuwa72/lead-cli/internal/state"
 )
 
 // previewSnapshot is the complete data shown in a preview or detail pane.
 type previewSnapshot struct {
-	issue       ports.Issue
-	prNumber    int
-	prBody      string
-	prErr       bool
-	comments    []ports.Comment
-	commentsErr bool
-	agentLog    string
-	prDiff      string
-	prDiffErr   bool
+	issue         ports.Issue
+	prNumber      int
+	prBody        string
+	prErr         bool
+	comments      []ports.Comment
+	commentsErr   bool
+	prComments    []ports.Comment
+	agentLog      string
+	logSummary    logtail.Summary
+	hasLogSummary bool
+	prDiff        string
+	prDiffErr     bool
 	// fetchedAt bounds how long the in-session snapshot is reused (issue #263).
 	fetchedAt time.Time
 }
@@ -37,7 +43,10 @@ func (m *Model) applySnapshot(s previewSnapshot) {
 	m.detailPrErr = s.prErr
 	m.detailComments = s.comments
 	m.detailCommentsErr = s.commentsErr
+	m.detailPrComments = s.prComments
 	m.detailAgentLog = s.agentLog
+	m.detailLogSummary = s.logSummary
+	m.detailHasLogSummary = s.hasLogSummary
 	m.detailPrDiff = s.prDiff
 	m.detailPrDiffErr = s.prDiffErr
 }
@@ -189,6 +198,10 @@ func (m Model) previewLoadCmd(it Item, req int) tea.Cmd {
 		snap := previewSnapshot{issue: iss, prNumber: it.PRNumber, comments: comments, commentsErr: commentsErr}
 		if it.LogPath != "" {
 			snap.agentLog = readLogTail(it.LogPath, 100)
+			if sum, err := logtail.Summarize(it.LogPath); err == nil {
+				snap.logSummary = sum
+				snap.hasLogSummary = true
+			}
 		}
 		if it.PRNumber > 0 {
 			body, err := gh.PrBody(ctx, it.PRNumber)
@@ -202,6 +215,9 @@ func (m Model) previewLoadCmd(it Item, req int) tea.Cmd {
 				snap.prDiffErr = true
 			} else {
 				snap.prDiff = diff
+			}
+			if prComments, err := gh.PrComments(ctx, it.PRNumber); err == nil {
+				snap.prComments = prComments
 			}
 		}
 		return previewMsg{req: req, item: it, snapshot: snap, warn: warn}
@@ -263,7 +279,10 @@ func (m *Model) loadPreviewForCurrent() tea.Cmd {
 		m.detail = ports.Issue{}
 		m.detailPrNum, m.detailPrBody, m.detailOffset = 0, "", 0
 		m.detailPrErr, m.detailComments, m.detailCommentsErr = false, nil, false
+		m.detailPrComments = nil
 		m.detailAgentLog = ""
+		m.detailLogSummary = logtail.Summary{}
+		m.detailHasLogSummary = false
 		m.detailPrDiff = ""
 		m.detailPrDiffErr = false
 		m.previewOffset = 0
@@ -286,6 +305,10 @@ func (m *Model) loadPreviewForCurrent() tea.Cmd {
 		snap := previewSnapshot{issue: entry.Issue, prNumber: it.PRNumber, comments: entry.Comments}
 		if it.LogPath != "" {
 			snap.agentLog = readLogTail(it.LogPath, 100)
+			if sum, err := logtail.Summarize(it.LogPath); err == nil {
+				snap.logSummary = sum
+				snap.hasLogSummary = true
+			}
 		}
 		m.applySnapshot(snap)
 		m.previewLoading = false
@@ -294,7 +317,10 @@ func (m *Model) loadPreviewForCurrent() tea.Cmd {
 		m.detail = ports.Issue{Number: it.Number, Title: it.Title, State: "OPEN"}
 		m.detailPrNum, m.detailPrBody, m.detailOffset = 0, "", 0
 		m.detailPrErr, m.detailComments, m.detailCommentsErr = false, nil, false
+		m.detailPrComments = nil
 		m.detailAgentLog = ""
+		m.detailLogSummary = logtail.Summary{}
+		m.detailHasLogSummary = false
 		m.detailPrDiff = ""
 		m.detailPrDiffErr = false
 		m.previewOffset = 0
@@ -444,6 +470,12 @@ func (m Model) previewContent(h int) ([]string, bool) {
 	case inspectorTabLog:
 		return m.logTabPreview(out, row.Item, h)
 	}
+	if ev := m.evidenceSummaryLines(row.Item); len(ev) > 0 {
+		out = append(out, ev...)
+		if len(out) >= h {
+			return out[:h], true
+		}
+	}
 	kind := row.Item.Kind
 	more := false
 	switch kind {
@@ -456,9 +488,187 @@ func (m Model) previewContent(h int) ([]string, bool) {
 	case KindRunning:
 		out, more = m.runningPreview(out, row.Item, h)
 	default:
-		out, more = appendSourceBody(out, m.detail.Body, "Issue", h)
+		out, more = appendSourceBody(out, m.detail.Body, "Issue", h-len(out))
 	}
 	return out, more
+}
+
+var (
+	reviewVerdictPattern  = regexp.MustCompile(`(?m)^VERDICT:\s*(\S+)`)
+	reviewScenarioPattern = regexp.MustCompile(`(?m)^SCENARIOS:\s*(\d+/\d+|error)`)
+	reviewBlockersPattern = regexp.MustCompile(`(?m)^BLOCKERS:\s*(\d+)`)
+	reviewPrecheckPattern = regexp.MustCompile(`(?m)^PRECHECK:\s*(.+)$`)
+)
+
+func (m Model) evidenceSummaryLines(it *Item) []string {
+	if it == nil {
+		return nil
+	}
+	var lines []string
+
+	var risks []string
+	for _, lbl := range m.detail.Labels {
+		if strings.HasPrefix(strings.ToLower(lbl), "risk:") {
+			risks = append(risks, Sanitize(lbl))
+		}
+	}
+
+	var statusParts []string
+	if len(risks) > 0 {
+		statusParts = append(statusParts, strings.Join(risks, ","))
+	}
+	if it.Stage != "" {
+		statusParts = append(statusParts, "Stage: "+Sanitize(it.Stage))
+	}
+	if it.Attempts > 0 {
+		statusParts = append(statusParts, fmt.Sprintf("Attempts: %d", it.Attempts))
+	}
+	if it.ConflictAttempts > 0 {
+		statusParts = append(statusParts, fmt.Sprintf("Conflicts: %d", it.ConflictAttempts))
+	}
+	if it.DeferredBy > 0 {
+		statusParts = append(statusParts, fmt.Sprintf("Deferred: #%d", it.DeferredBy))
+	}
+
+	var prReviewLines []string
+	if m.detailPrNum > 0 && len(m.detailPrComments) > 0 {
+		prReviewLines = reviewEvidenceLines(m.detailPrNum, m.detailPrComments)
+	}
+
+	var logSummary logtail.Summary
+	hasLog := false
+	if m.detailHasLogSummary {
+		logSummary = m.detailLogSummary
+		hasLog = true
+	} else if m.detailAgentLog != "" {
+		logSummary = logtail.SummarizeText(m.detailAgentLog)
+		hasLog = true
+	}
+
+	var failureLine string
+	var activityLine string
+	if it.Kind == KindRunning || it.Kind == KindBlocked {
+		errText := strings.TrimSpace(it.LastError)
+		if errText == "" && hasLog {
+			errText = strings.TrimSpace(logSummary.LastError)
+		}
+		if errText == "" {
+			errText = strings.TrimSpace(m.detail.BlockedReason)
+		}
+		if errText != "" {
+			outcome := ledger.OutcomeRetry
+			if it.Kind == KindBlocked {
+				outcome = ledger.OutcomeBlocked
+			}
+			reason := ledger.ClassifyFailure(outcome, errText)
+			failureLine = fmt.Sprintf("Failure [%s]: %s", reason, truncateSummaryLine(Sanitize(errText), 120))
+		}
+		if hasLog && (logSummary.ToolCalls > 0 || logSummary.LastTool != "" || logSummary.LastStep != "" || logSummary.InputTokens > 0 || logSummary.OutputTokens > 0 || logSummary.CostUSD > 0) {
+			var actParts []string
+			if logSummary.ToolCalls > 0 {
+				actParts = append(actParts, fmt.Sprintf("tools=%d", logSummary.ToolCalls))
+			}
+			if logSummary.LastTool != "" {
+				actParts = append(actParts, "last="+Sanitize(logSummary.LastTool))
+			}
+			if logSummary.LastStep != "" {
+				actParts = append(actParts, fmt.Sprintf("step=%q", truncateSummaryLine(Sanitize(logSummary.LastStep), 60)))
+			}
+			if logSummary.InputTokens > 0 || logSummary.OutputTokens > 0 {
+				actParts = append(actParts, fmt.Sprintf("tokens=%din/%dout", logSummary.InputTokens, logSummary.OutputTokens))
+			}
+			if logSummary.CostUSD > 0 {
+				actParts = append(actParts, fmt.Sprintf("cost=$%.4f", logSummary.CostUSD))
+			}
+			if len(actParts) > 0 {
+				activityLine = "Activity: " + strings.Join(actParts, "  ")
+			}
+		}
+	}
+
+	hasExtra := len(statusParts) > 0 || len(prReviewLines) > 0 || failureLine != "" || activityLine != ""
+	if !hasExtra {
+		return nil
+	}
+	statusParts = append([]string{strings.ToLower(it.Kind.Title())}, statusParts...)
+	lines = append(lines, "Evidence & Status: "+strings.Join(statusParts, "  "))
+	lines = append(lines, prReviewLines...)
+	if failureLine != "" {
+		lines = append(lines, failureLine)
+	}
+	if activityLine != "" {
+		lines = append(lines, activityLine)
+	}
+	return lines
+}
+
+func reviewEvidenceLines(prNum int, comments []ports.Comment) []string {
+	marker, hasMarker := review.LatestMarker(comments)
+	var body string
+	for i := len(comments) - 1; i >= 0; i-- {
+		c := comments[i]
+		if _, ok := review.LatestMarker([]ports.Comment{c}); ok ||
+			strings.Contains(c.Body, "## lead review:") ||
+			reviewVerdictPattern.MatchString(c.Body) {
+			body = c.Body
+			break
+		}
+	}
+	if !hasMarker && body == "" {
+		return nil
+	}
+
+	verdict := marker.Verdict
+	if verdict == "" {
+		if m := reviewVerdictPattern.FindStringSubmatch(body); m != nil {
+			verdict = m[1]
+		}
+	}
+	scenarios := marker.Scenarios
+	if scenarios == "" {
+		if m := reviewScenarioPattern.FindStringSubmatch(body); m != nil {
+			scenarios = m[1]
+		}
+	}
+	blockers := ""
+	if m := reviewBlockersPattern.FindStringSubmatch(body); m != nil {
+		blockers = m[1]
+	}
+	precheck := ""
+	if m := reviewPrecheckPattern.FindStringSubmatch(body); m != nil {
+		precheck = strings.TrimSpace(m[1])
+	}
+
+	var parts []string
+	if verdict != "" {
+		parts = append(parts, "verdict="+Sanitize(verdict))
+	}
+	if scenarios != "" {
+		parts = append(parts, "scenarios="+Sanitize(scenarios))
+	}
+	if blockers != "" {
+		parts = append(parts, "blockers="+Sanitize(blockers))
+	}
+	var out []string
+	if len(parts) > 0 {
+		out = append(out, fmt.Sprintf("Review (PR #%d): %s", prNum, strings.Join(parts, "  ")))
+	}
+	if precheck != "" {
+		out = append(out, "Precheck: "+truncateSummaryLine(Sanitize(precheck), 120))
+	}
+	return out
+}
+
+func truncateSummaryLine(s string, maxRunes int) string {
+	joined := strings.Join(strings.Fields(s), " ")
+	runes := []rune(joined)
+	if len(runes) <= maxRunes {
+		return joined
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
 }
 
 func (m Model) diffTabPreview(out []string, it *Item, h int) ([]string, bool) {
@@ -615,8 +825,8 @@ func (m Model) reviewPreview(out []string, it *Item, h int) ([]string, bool) {
 func (m Model) blockedPreview(out []string, it *Item, h int) ([]string, bool) {
 	if m.detail.BlockedReason != "" {
 		out = append(out, "Blocked reason · Issue")
-		lines, more := appendSourceBody(out[1:], m.detail.BlockedReason, "Issue", h-1)
-		out = append(out[:1], lines...)
+		lines, more := appendSourceBody(out, m.detail.BlockedReason, "Issue", h-len(out))
+		out = lines
 		if more {
 			return out, true
 		}
@@ -627,8 +837,8 @@ func (m Model) blockedPreview(out []string, it *Item, h int) ([]string, bool) {
 		if latest.Author != "" {
 			body = fmt.Sprintf("@%s: %s", latest.Author, body)
 		}
-		lines, more := appendSourceBody(out[1:], body, "Comment", h-1)
-		out = append(out[:1], lines...)
+		lines, more := appendSourceBody(out, body, "Comment", h-len(out))
+		out = lines
 		if more {
 			return out, true
 		}
@@ -646,21 +856,21 @@ func (m Model) blockedPreview(out []string, it *Item, h int) ([]string, bool) {
 	}
 	// Always show the issue body for blocked items so the original description is visible.
 	if remaining := h - len(out); remaining > 0 {
-		lines, more := appendSourceBody(out, m.detail.Body, "Issue", h)
+		lines, more := appendSourceBody(out, m.detail.Body, "Issue", remaining)
 		return lines, more
 	}
 	return out, false
 }
 
 func (m Model) mergedPreview(out []string, it *Item, h int) ([]string, bool) {
-	remaining := h
+	remaining := h - len(out)
 	if m.detailPrNum > 0 {
 		if m.detailPrErr {
 			out = append(out, fmt.Sprintf("PR details unavailable (#%d)", m.detailPrNum))
 			remaining--
 		} else if m.detailPrBody != "" {
 			source := fmt.Sprintf("PR #%d", m.detailPrNum)
-			lines, more := appendSourceBody(out, m.detailPrBody, source, h)
+			lines, more := appendSourceBody(out, m.detailPrBody, source, remaining)
 			out = lines
 			if more {
 				return out, true
@@ -675,7 +885,7 @@ func (m Model) mergedPreview(out []string, it *Item, h int) ([]string, bool) {
 		remaining--
 	}
 	if remaining > 0 {
-		lines, more := appendSourceBody(out, m.detail.Body, "Issue", h)
+		lines, more := appendSourceBody(out, m.detail.Body, "Issue", remaining)
 		out = lines
 		if more {
 			return out, true
@@ -802,6 +1012,12 @@ func (m Model) detailContent() string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "#%d %s  [%s]\n\n", m.detail.Number, m.detail.Title, m.detail.State)
+	if it := m.currentItem(); it != nil {
+		if ev := m.evidenceSummaryLines(it); len(ev) > 0 {
+			b.WriteString(strings.Join(ev, "\n"))
+			b.WriteString("\n\n")
+		}
+	}
 	if m.detail.BlockedReason != "" {
 		b.WriteString("Blocked reason · Issue\n")
 		b.WriteString(m.detail.BlockedReason)

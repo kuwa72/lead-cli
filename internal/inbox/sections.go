@@ -69,17 +69,19 @@ const MaxMergedItems = 20
 
 // Item is one row. Number/Title come from gh; the rest from workflows.json.
 type Item struct {
-	Number    int
-	Title     string
-	UpdatedAt time.Time
-	Kind      Kind
-	Agent     string
-	Attempts  int
-	PID       int
-	LogPath   string
-	Branch    string
-	PRNumber  int
-	MergedAt  time.Time
+	Number           int
+	Title            string
+	UpdatedAt        time.Time
+	Kind             Kind
+	Agent            string
+	Attempts         int
+	ConflictAttempts int
+	PID              int
+	LogPath          string
+	LastError        string
+	Branch           string
+	PRNumber         int
+	MergedAt         time.Time
 	// StartedAt marks the latest headless launch (elapsed display).
 	// Zero means unknown: elapsed is omitted.
 	StartedAt time.Time
@@ -134,7 +136,7 @@ func Build(needsReview, blocked []ports.IssueSummary, merged []ports.MergedIssue
 	}
 	enrich := func(it Item) Item {
 		if w, ok := byIssue[it.Number]; ok {
-			it.Agent, it.Attempts, it.PID, it.LogPath, it.Branch, it.PRNumber = w.Agent, w.Attempts, w.PID, w.LogPath, w.Branch, firstPRNumber(w.PullRequests)
+			it.Agent, it.Attempts, it.ConflictAttempts, it.PID, it.LogPath, it.LastError, it.Branch, it.PRNumber = w.Agent, w.Attempts, w.ConflictAttempts, w.PID, w.LogPath, w.LastError, w.Branch, firstPRNumber(w.PullRequests)
 		}
 		return it
 	}
@@ -212,7 +214,7 @@ func Build(needsReview, blocked []ports.IssueSummary, merged []ports.MergedIssue
 		if t := titleByIssue[w.Issue]; t != "" {
 			title = t
 		}
-		it := Item{Number: w.Issue, Title: title, Agent: w.Agent, Attempts: w.Attempts, PID: w.PID, LogPath: w.LogPath, Branch: w.Branch, PRNumber: firstPRNumber(w.PullRequests), StartedAt: w.StartedAt, Kind: KindRunning}
+		it := Item{Number: w.Issue, Title: title, Agent: w.Agent, Attempts: w.Attempts, ConflictAttempts: w.ConflictAttempts, PID: w.PID, LogPath: w.LogPath, LastError: w.LastError, Branch: w.Branch, PRNumber: firstPRNumber(w.PullRequests), StartedAt: w.StartedAt, Kind: KindRunning}
 		if l, ok := bo.Landings[w.Issue]; ok {
 			it.Stage = l.Stage
 		}

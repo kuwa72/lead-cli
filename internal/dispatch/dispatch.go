@@ -154,12 +154,14 @@ const (
 
 // Result describes one issue handled in a pass.
 type Result struct {
-	Issue    int
-	Outcome  Outcome
-	Attempts int
-	Worktree string
-	LogPath  string
-	Err      error
+	Issue              int
+	Outcome            Outcome
+	Attempts           int
+	ConflictRecoveries int
+	FailureReason      string
+	Worktree           string
+	LogPath            string
+	Err                error
 }
 
 // Running is an agent from an earlier pass (or an earlier `lead` process)
@@ -811,18 +813,31 @@ func (d *Dispatcher) recordRun(opts Options, number int, started time.Time, agen
 	if opts.LedgerPath == "" {
 		return
 	}
-	attempts := res.Attempts
-	if err := ledger.Append(opts.LedgerPath, ledger.Record{
-		Repo:      repo,
-		Issue:     number,
-		Phase:     ledger.PhaseRun,
-		Agent:     agent,
-		Mode:      state.ModeImplement,
-		StartedAt: started,
-		EndedAt:   time.Now(),
-		Outcome:   string(res.Outcome),
-		Attempts:  attempts,
-	}); err != nil {
+	rec := ledger.Record{
+		Repo:               repo,
+		Issue:              number,
+		Phase:              ledger.PhaseRun,
+		Agent:              agent,
+		Mode:               state.ModeImplement,
+		StartedAt:          started,
+		EndedAt:            time.Now(),
+		Outcome:            string(res.Outcome),
+		Attempts:           res.Attempts,
+		ConflictRecoveries: res.ConflictRecoveries,
+		FailureReason:      res.FailureReason,
+	}
+	if rec.FailureReason == "" && res.Outcome != OutcomeCompleted && res.Err != nil {
+		rec.FailureReason = ledger.ClassifyFailure(string(res.Outcome), res.Err.Error())
+	}
+	if res.LogPath != "" {
+		if sum, err := logtail.Summarize(res.LogPath); err == nil {
+			rec.InputTokens = sum.InputTokens
+			rec.OutputTokens = sum.OutputTokens
+			rec.CostUSD = sum.CostUSD
+			rec.ToolCalls = sum.ToolCalls
+		}
+	}
+	if err := ledger.Append(opts.LedgerPath, rec); err != nil {
 		fmt.Fprintf(os.Stderr, "dispatch: ledger: %v\n", err)
 	}
 }
@@ -865,6 +880,12 @@ func (d *Dispatcher) evaluate(ctx context.Context, opts Options, number int, rep
 	if viewErr == nil && strings.EqualFold(after.State, "CLOSED") {
 		d.mu.Lock()
 		defer d.mu.Unlock()
+		if w, ok, gerr := d.Store.Get(number, ""); gerr == nil && ok {
+			if w.Attempts > 0 {
+				res.Attempts = w.Attempts + 1
+			}
+			res.ConflictRecoveries = w.ConflictAttempts
+		}
 		if worktree != "" {
 			if err := d.Git.WorktreeRemove(repoRoot, worktree, true); err != nil {
 				res.Outcome, res.Err = OutcomeError, fmt.Errorf("#%d: closed, but worktree cleanup failed: %w", number, err)
@@ -903,6 +924,7 @@ func (d *Dispatcher) evaluate(ctx context.Context, opts Options, number int, rep
 			res.Outcome, res.Err = OutcomeError, err
 			return res
 		}
+		res.FailureReason = ledger.FailureMergeConflict
 		if conflictAttempts <= opts.MaxConflictAttempts {
 			res.Outcome = OutcomeRetry
 			return res
@@ -932,6 +954,7 @@ func (d *Dispatcher) evaluate(ctx context.Context, opts Options, number int, rep
 	res.Attempts = attempts
 	if attempts < opts.MaxAttempts && !strings.Contains(cause, "--override-guardrail") {
 		res.Outcome = OutcomeRetry
+		res.FailureReason = classifyDispatchFailure(string(res.Outcome), waitErr, cause, logPath)
 		return res
 	}
 
@@ -940,7 +963,31 @@ func (d *Dispatcher) evaluate(ctx context.Context, opts Options, number int, rep
 		return res
 	}
 	res.Outcome = OutcomeBlocked
+	res.FailureReason = classifyDispatchFailure(string(res.Outcome), waitErr, cause, logPath)
 	return res
+}
+
+func classifyDispatchFailure(outcome string, waitErr error, cause, logPath string) string {
+	var hi *watchdog.HealthIssue
+	if errors.As(waitErr, &hi) {
+		switch hi.Kind {
+		case watchdog.KindThrashing:
+			return ledger.FailureThrashingLoop
+		case watchdog.KindStall, watchdog.KindMaxRuntime:
+			return ledger.FailureStallTimeout
+		}
+	}
+	if ports.IsMergeConflictError(waitErr) {
+		return ledger.FailureMergeConflict
+	}
+	var tail string
+	if logPath != "" {
+		tail = logtail.Tail(logPath, BlockedLogLines, BlockedLogBytes)
+	}
+	if IsQuotaError(waitErr, tail) {
+		return ledger.FailureRateLimit
+	}
+	return ledger.ClassifyFailure(outcome, cause)
 }
 
 // Blocked report log caps (issue #188): the excerpt stays readable.

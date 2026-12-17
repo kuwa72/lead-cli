@@ -1898,5 +1898,93 @@ func TestOnce_ExistingOpenPRInjectsReviewCommentsOnInitialRun(t *testing.T) {
 	}
 }
 
+func TestOnce_RecordsUsageMetricsAndFailureReasonsToLedger(t *testing.T) {
+	d, gh, _, l := newFixture(t, 7)
+	ledgerPath := filepath.Join(t.TempDir(), "runs.jsonl")
+	d.Opts.LedgerPath = ledgerPath
+	d.Opts.MaxAttempts = 2
+	d.Opts.MaxConflictAttempts = 2
+	gh.PRByBranch = map[string]int{"issue/7-dispatch-me": 9}
+
+	landCalls := 0
+	d.Land = func(_ context.Context, issue, pr int) error {
+		landCalls++
+		if landCalls == 1 {
+			return errors.New("PR #9: merge conflict; resolve it first")
+		}
+		iss := gh.Issues[issue]
+		iss.State = "CLOSED"
+		gh.Issues[issue] = iss
+		return nil
+	}
+
+	l.OnWait = func(c launchCall) error {
+		logBody := strings.Join([]string{
+			`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"},{"type":"tool_use","name":"Edit"}]}}`,
+			`{"type":"result","is_error":false,"result":"done","total_cost_usd":0.032,"usage":{"input_tokens":900,"output_tokens":180}}`,
+		}, "\n") + "\n"
+		return os.WriteFile(c.LogPath, []byte(logBody), 0o644)
+	}
+
+	if _, err := d.Once(context.Background()); err != nil {
+		t.Fatalf("Once #1: %v", err)
+	}
+	if _, err := d.Once(context.Background()); err != nil {
+		t.Fatalf("Once #2: %v", err)
+	}
+
+	recs, err := ledger.Read(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("records = %d, want 2", len(recs))
+	}
+	if recs[0].FailureReason != ledger.FailureMergeConflict {
+		t.Errorf("rec[0].FailureReason = %q, want %q", recs[0].FailureReason, ledger.FailureMergeConflict)
+	}
+	if recs[0].ToolCalls != 2 || recs[0].InputTokens != 900 || recs[0].OutputTokens != 180 || recs[0].CostUSD < 0.031 {
+		t.Errorf("rec[0] usage = %+v", recs[0])
+	}
+	if recs[1].Outcome != ledger.OutcomeCompleted || recs[1].FailureReason != "" {
+		t.Errorf("rec[1] outcome/reason = %+v", recs[1])
+	}
+	if recs[1].ConflictRecoveries != 1 {
+		t.Errorf("rec[1].ConflictRecoveries = %d, want 1", recs[1].ConflictRecoveries)
+	}
+}
+
+func TestOnce_RecordsStallFailureReasonToLedger(t *testing.T) {
+	d, _, _, _ := newFixture(t, 7)
+	ledgerPath := filepath.Join(t.TempDir(), "runs.jsonl")
+	d.Opts.LedgerPath = ledgerPath
+	d.Opts.MaxAttempts = 1
+	d.Opts.StuckAfter = time.Minute
+
+	logPath := filepath.Join(t.TempDir(), "stuck.log")
+	if err := os.WriteFile(logPath, []byte("waiting\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-10 * time.Minute)
+	_ = os.Chtimes(logPath, old, old)
+	_ = d.Store.Upsert(state.Workflow{
+		Issue: 7, Repository: "github.com/o/r", Branch: "issue/7-dispatch-me",
+		Status: state.StatusInProgress, Agent: "claude", PID: 12345, LogPath: logPath, StartedAt: old,
+	})
+	d.ProcessAlive = func(int) bool { return true }
+	d.Kill = func(int) error { return nil }
+
+	if _, err := d.Once(context.Background()); err != nil {
+		t.Fatalf("Once: %v", err)
+	}
+	recs, err := ledger.Read(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || recs[0].FailureReason != ledger.FailureStallTimeout {
+		t.Fatalf("records = %+v, want failure_reason=%q", recs, ledger.FailureStallTimeout)
+	}
+}
+
 
 

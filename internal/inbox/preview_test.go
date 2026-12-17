@@ -848,4 +848,166 @@ func TestPreview_RunningLongLogLinesKeepLatestTailVisible(t *testing.T) {
 	}
 }
 
+func TestInspectorOverview_ShowsEvidenceAndReviewSummary(t *testing.T) {
+	gh, _, m := newFixture(t)
+	m.width = 140
+	m.height = 36
+
+	gh.Issues[7] = ports.Issue{
+		Number: 7,
+		Title:  "spec: add warning",
+		Body:   "ISSUEBODY_MARKER\nactual issue body",
+		State:  "OPEN",
+		Labels: []string{"needs-review", "risk:b"},
+	}
+	sha := "0123456789abcdef0123456789abcdef01234567"
+	gh.PRThread = []ports.Comment{
+		{
+			Author: "reviewer",
+			Body: "<!-- lead-review sha=" + sha + " verdict=pass scenarios=3/3 -->\n" +
+				"## lead review: PR #77\n\nVERDICT: pass\nSCENARIOS: 3/3\nBLOCKERS: 0 | ADVISORIES: 1\n" +
+				"PRECHECK: 4 files (+80/-12), tampering_signals=0\n",
+		},
+	}
+
+	store := m.opts.Store
+	if err := store.Upsert(state.Workflow{
+		Issue:            7,
+		Status:           state.StatusAwaitingReview,
+		Agent:            "claude",
+		Attempts:         2,
+		ConflictAttempts: 1,
+		PullRequests:     []state.PRRef{{Number: 77, Status: "open"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	m, _ = Drain(m, m.loadCmd())
+	m = press(t, m, "j", "k")
+
+	v := m.View()
+	for _, want := range []string{
+		"Evidence & Status",
+		"risk:b",
+		"Attempts: 2",
+		"Conflicts: 1",
+		"verdict=pass",
+		"scenarios=3/3",
+		"blockers=0",
+		"4 files (+80/-12)",
+		"ISSUEBODY_MARKER",
+	} {
+		if !strings.Contains(v, want) {
+			t.Errorf("Overview missing %q:\n%s", want, v)
+		}
+	}
+	if strings.Index(v, "Evidence & Status") > strings.Index(v, "ISSUEBODY_MARKER") {
+		t.Errorf("Evidence & Status must appear before Issue body:\n%s", v)
+	}
+}
+
+func TestInspectorOverview_BlockedShowsFailureReasonAndLogSummary(t *testing.T) {
+	gh, _, m := newFixture(t)
+	m.width = 140
+	m.height = 36
+
+	logPath := filepath.Join(t.TempDir(), "issue-9.log")
+	logBody := strings.Join([]string{
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"},{"type":"tool_use","name":"Bash"}]}}`,
+		`{"type":"result","is_error":true,"result":"rate limit exceeded","total_cost_usd":0.025,"usage":{"input_tokens":500,"output_tokens":75}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(logBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gh.Issues[9] = ports.Issue{
+		Number: 9,
+		Title:  "impl stuck",
+		Body:   "blocked issue body",
+		State:  "OPEN",
+		Labels: []string{"blocked", "risk:a"},
+	}
+	store := m.opts.Store
+	if err := store.Upsert(state.Workflow{
+		Issue:     9,
+		Status:    state.StatusBlocked,
+		Agent:     "claude",
+		Attempts:  3,
+		LogPath:   logPath,
+		LastError: "429 Too Many Requests - rate limit exceeded",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	m, _ = Drain(m, m.loadCmd())
+	idx := m.rowIndex(KindBlocked, 9)
+	for m.cursor < idx {
+		m = press(t, m, "j")
+	}
+
+	v := m.View()
+	for _, want := range []string{
+		"Evidence & Status",
+		"risk:a",
+		"Attempts: 3",
+		"Failure [rate_limit]",
+		"tools=2",
+		"last=Bash",
+		"500in/75out",
+		"$0.0250",
+		"blocked issue body",
+	} {
+		if !strings.Contains(v, want) {
+			t.Errorf("Blocked Overview missing %q:\n%s", want, v)
+		}
+	}
+}
+
+func TestInspectorOverview_RunningShowsActivitySummary(t *testing.T) {
+	gh, _, m := newFixture(t)
+	m.width = 140
+	m.height = 36
+
+	logPath := filepath.Join(t.TempDir(), "issue-72.log")
+	logBody := strings.Join([]string{
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit"},{"type":"text","text":"Running unit tests"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(logBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gh.Issues[72] = ports.Issue{Number: 72, Title: "running task", Body: "body", State: "OPEN", Labels: []string{"ready", "risk:b"}}
+	if err := m.opts.Store.Upsert(state.Workflow{
+		Issue:     72,
+		Status:    state.StatusInProgress,
+		Agent:     "claude",
+		Attempts:  1,
+		LogPath:   logPath,
+		LastError: "previous CI failure",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	m, _ = Drain(m, m.loadCmd())
+	m = press(t, m, "z")
+	idx := m.rowIndex(KindRunning, 72)
+	for m.cursor < idx {
+		m = press(t, m, "j")
+	}
+
+	v := m.View()
+	for _, want := range []string{
+		"Evidence & Status",
+		"risk:b",
+		"Attempts: 1",
+		"tools=1",
+		"last=Edit",
+		"Agent Live Output",
+	} {
+		if !strings.Contains(v, want) {
+			t.Errorf("Running Overview missing %q:\n%s", want, v)
+		}
+	}
+}
+
 
