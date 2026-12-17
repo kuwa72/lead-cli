@@ -1445,6 +1445,12 @@ func TestLoop_WakeTriggersImmediatePass(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("Wake() did not trigger immediate dispatch pass within 1s")
 	}
+	// Wait for runOne (evaluate + defer recordRun) to finish touching Store/TempDir
+	// before cancelling Loop and returning from the test.
+	waitFor(t, "dispatched run settled", func() bool {
+		recs, err := ledger.Read(ledger.Path(d.Store.Path))
+		return err == nil && len(recs) == 1
+	})
 	cancel()
 	<-done
 }
