@@ -20,15 +20,17 @@ import (
 	"github.com/kuwa72/lead-cli/internal/scenario"
 	"github.com/kuwa72/lead-cli/internal/state"
 	"github.com/kuwa72/lead-cli/internal/testutil"
+	"github.com/kuwa72/lead-cli/internal/watchdog"
 )
 
 // fakeGit records worktree operations and materializes worktree dirs so the
 // launcher has a real cwd to point at.
 type fakeGit struct {
-	root    string
-	origin  string
-	Added   []string
-	Removed []string
+	root     string
+	origin   string
+	diffStat string
+	Added    []string
+	Removed  []string
 }
 
 func (g *fakeGit) RepoRoot(dir string) (string, error) { return g.root, nil }
@@ -61,6 +63,7 @@ func (g *fakeGit) ListBranches(repoDir string) ([]string, error) {
 	return nil, nil
 }
 func (g *fakeGit) CheckoutBranch(repoDir, branch string) error { return nil }
+func (g *fakeGit) DiffStat(dir, base string) (string, error)  { return g.diffStat, nil }
 
 type launchCall struct {
 	Dir     string
@@ -1684,6 +1687,208 @@ func TestOnce_ReReadiedBlockedIssueResetsAndDispatches(t *testing.T) {
 	}
 	if len(l.Calls) != 1 {
 		t.Errorf("launch calls = %d, want 1", len(l.Calls))
+	}
+}
+
+func TestExecLauncher_WatchdogKillsSilentHang(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	t.Setenv("HANG_PID_FILE", pidFile)
+	testutil.InstallDummy(t, "claude", "echo $$ > \"$HANG_PID_FILE\"\nsleep 60")
+
+	l := &ExecLauncher{
+		StuckAfter:   150 * time.Millisecond,
+		PollInterval: 20 * time.Millisecond,
+	}
+	logPath := filepath.Join(t.TempDir(), "logs", "hang.log")
+	proc, err := l.Start(context.Background(), t.TempDir(), []string{"claude", "-p", "hang"}, logPath)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	start := time.Now()
+	waitErr := proc.Wait()
+	if waitErr == nil {
+		t.Fatal("silent hanging agent Wait() = nil, want StalledError")
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Fatalf("watchdog took too long: %s", time.Since(start))
+	}
+	var se *watchdog.StalledError
+	if !errors.As(waitErr, &se) {
+		t.Fatalf("Wait() = %v (%T), want *watchdog.StalledError", waitErr, waitErr)
+	}
+	var hi *watchdog.HealthIssue
+	if !errors.As(waitErr, &hi) || hi.Kind != watchdog.KindStall {
+		t.Errorf("Wait() health issue = %+v, want KindStall", hi)
+	}
+	pidB, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pid file: %v", err)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(pidB)))
+	if pid > 0 && syscall.Kill(pid, 0) == nil {
+		t.Errorf("agent pid %d still alive after stall kill", pid)
+	}
+}
+
+func TestExecLauncher_WatchdogKillsThrashingLoop(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	t.Setenv("THRASH_PID_FILE", pidFile)
+	testutil.InstallDummy(t, "claude", `echo $$ > "$THRASH_PID_FILE"
+for i in 1 2 3 4 5 6; do
+  echo "Error: tool failed: permission denied"
+  sleep 0.02
+done
+sleep 60`)
+
+	l := &ExecLauncher{
+		StuckAfter:      30 * time.Minute,
+		PollInterval:    20 * time.Millisecond,
+		ThrashThreshold: 5,
+	}
+	logPath := filepath.Join(t.TempDir(), "logs", "thrash.log")
+	proc, err := l.Start(context.Background(), t.TempDir(), []string{"claude", "-p", "thrash"}, logPath)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitErr := proc.Wait()
+	if waitErr == nil {
+		t.Fatal("thrashing agent Wait() = nil, want StalledError")
+	}
+	var se *watchdog.StalledError
+	if !errors.As(waitErr, &se) {
+		t.Fatalf("Wait() = %v (%T), want *watchdog.StalledError", waitErr, waitErr)
+	}
+	var hi *watchdog.HealthIssue
+	if !errors.As(waitErr, &hi) || hi.Kind != watchdog.KindThrashing {
+		t.Errorf("Wait() health issue = %+v, want KindThrashing", hi)
+	}
+	if !strings.Contains(waitErr.Error(), "thrashing") {
+		t.Errorf("Wait() = %q, want thrashing mention", waitErr.Error())
+	}
+	pidB, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pid file: %v", err)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(pidB)))
+	if pid > 0 && syscall.Kill(pid, 0) == nil {
+		t.Errorf("agent pid %d still alive after thrashing kill", pid)
+	}
+}
+
+func TestOnce_LiveWatchdogStopsStalledAgent(t *testing.T) {
+	testutil.InstallDummy(t, "claude", "sleep 60")
+	root := t.TempDir()
+	gh := &testutil.FakeGhClient{
+		Issues:  map[int]ports.Issue{7: {Number: 7, Title: "hang", Body: "body", State: "OPEN"}},
+		Labeled: map[string][]ports.IssueSummary{"ready": {{Number: 7, Title: "hang"}}},
+	}
+	d := &Dispatcher{
+		Gh:       gh,
+		Git:      &fakeGit{root: root, origin: "github.com/o/r"},
+		Store:    &state.Store{Path: filepath.Join(t.TempDir(), "workflows.json")},
+		Launcher: &ExecLauncher{PollInterval: 20 * time.Millisecond},
+		Opts: Options{
+			Parallel:    1,
+			Agent:       "claude",
+			MaxAttempts: 2,
+			StuckAfter:  150 * time.Millisecond,
+			LogDir:      filepath.Join(t.TempDir(), "logs"),
+			WorkDir:     root,
+		},
+	}
+
+	rep, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once: %v", err)
+	}
+	if len(rep.Results) != 1 || rep.Results[0].Outcome != OutcomeRetry {
+		t.Fatalf("results = %+v, want OutcomeRetry", rep.Results)
+	}
+	if rep.Results[0].Err == nil || !strings.Contains(rep.Results[0].Err.Error(), "stalled") {
+		t.Errorf("err = %v, want stalled error", rep.Results[0].Err)
+	}
+}
+
+func TestOnce_RetryInjectsStructuredHandoffWithPRCommentsAndDiffStat(t *testing.T) {
+	d, gh, fgit, l := newFixture(t, 7)
+	fgit.diffStat = " internal/handler.go | 12 +++++++-----\n 1 file changed, 7 insertions(+), 5 deletions(-)"
+	gh.PRByBranch = map[string]int{"issue/7-dispatch-me": 9}
+	attempt := 0
+	l.OnWait = func(c launchCall) error {
+		attempt++
+		if attempt == 1 {
+			_ = os.MkdirAll(filepath.Dir(c.LogPath), 0o755)
+			_ = os.WriteFile(c.LogPath, []byte("building...\nError: panic in handler.go line 42\n"), 0o644)
+			return errors.New("exit status 1")
+		}
+		iss := gh.Issues[7]
+		iss.State = "CLOSED"
+		gh.Issues[7] = iss
+		return nil
+	}
+
+	rep1, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #1: %v", err)
+	}
+	if rep1.Results[0].Outcome != OutcomeRetry {
+		t.Fatalf("Once #1 outcome = %v, want OutcomeRetry", rep1.Results[0].Outcome)
+	}
+
+	gh.PRThread = []ports.Comment{
+		{Author: "reviewer", Body: "lead review: NEEDS_WORK - add nil check in handler.go"},
+	}
+
+	rep2, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #2: %v", err)
+	}
+	if rep2.Results[0].Outcome != OutcomeCompleted {
+		t.Fatalf("Once #2 outcome = %v, want OutcomeCompleted", rep2.Results[0].Outcome)
+	}
+	if len(l.Calls) != 2 {
+		t.Fatalf("launch calls = %d, want 2", len(l.Calls))
+	}
+	secondPrompt := strings.Join(l.Calls[1].Argv, " ")
+	for _, want := range []string{
+		"前回試行からの構造化引継ぎ",
+		"exit status 1",
+		"panic in handler.go line 42",
+		"NEEDS_WORK - add nil check in handler.go",
+		"internal/handler.go | 12 +++++++-----",
+	} {
+		if !strings.Contains(secondPrompt, want) {
+			t.Errorf("second attempt prompt missing %q:\n%s", want, secondPrompt)
+		}
+	}
+	if len(gh.PRThreadCalls) == 0 || gh.PRThreadCalls[0] != 9 {
+		t.Errorf("PRThreadCalls = %v, want [9]", gh.PRThreadCalls)
+	}
+}
+
+func TestOnce_ExistingOpenPRInjectsReviewCommentsOnInitialRun(t *testing.T) {
+	d, gh, _, l := newFixture(t, 7)
+	gh.PRByBranch = map[string]int{"issue/7-dispatch-me": 12}
+	gh.PRThread = []ports.Comment{
+		{Author: "lead-bot", Body: "Review verdict: fix boundary test"},
+	}
+	l.OnWait = func(c launchCall) error {
+		iss := gh.Issues[7]
+		iss.State = "CLOSED"
+		gh.Issues[7] = iss
+		return nil
+	}
+
+	rep, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once: %v", err)
+	}
+	if rep.Results[0].Outcome != OutcomeCompleted {
+		t.Fatalf("outcome = %v, want OutcomeCompleted", rep.Results[0].Outcome)
+	}
+	prompt := strings.Join(l.Calls[0].Argv, " ")
+	if !strings.Contains(prompt, "fix boundary test") || !strings.Contains(prompt, "PR #12") {
+		t.Errorf("initial run with existing open PR missing PR review comment:\n%s", prompt)
 	}
 }
 

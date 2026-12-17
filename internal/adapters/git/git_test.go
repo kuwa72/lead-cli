@@ -431,3 +431,38 @@ func TestFetchTimesOutOnUnresponsiveRemote(t *testing.T) {
 		t.Errorf("Fetch took %v, want timeout around 150ms (<2s)", elapsed)
 	}
 }
+
+func TestDiffStat_IncludesCommittedAndUncommittedChanges(t *testing.T) {
+	repo := initRepo(t)
+	r := New()
+	wt := filepath.Join(t.TempDir(), "wt")
+	if err := r.WorktreeAdd(repo, wt, "issue/337-test"); err != nil {
+		t.Fatalf("WorktreeAdd: %v", err)
+	}
+	// Committed change on issue branch.
+	if err := os.WriteFile(filepath.Join(wt, "committed.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "committed.go"},
+		{"commit", "-m", "add committed"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	// Uncommitted modification on tracked file (f.txt from initRepo).
+	if err := os.WriteFile(filepath.Join(wt, "f.txt"), []byte("updated\nline2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stat, err := r.DiffStat(wt, "")
+	if err != nil {
+		t.Fatalf("DiffStat: %v", err)
+	}
+	if !strings.Contains(stat, "committed.go") || !strings.Contains(stat, "f.txt") {
+		t.Errorf("DiffStat = %q, want both committed.go and f.txt", stat)
+	}
+}

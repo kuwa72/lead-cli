@@ -781,6 +781,9 @@ type ExecRunner struct {
 	StallTimeout time.Duration
 	// MaxRuntime caps the whole run. Zero disables the wall-clock check.
 	MaxRuntime time.Duration
+	// Fallbacks lists fallback agent names to try sequentially when the
+	// running agent fails with a quota or rate-limit error (issue #337).
+	Fallbacks []string
 }
 
 var _ AgentRunner = (*ExecRunner)(nil)
@@ -790,6 +793,48 @@ func (e *ExecRunner) Run(ctx context.Context, dir string, argv []string, logPath
 	if len(argv) == 0 {
 		return nil, errors.New("spec: empty argv")
 	}
+	fallbacks := e.uniqueFallbacks(argv[0])
+	prompt := ""
+	if len(argv) > 1 {
+		prompt = argv[len(argv)-1]
+	}
+
+	curArgv := argv
+	for idx := 0; ; idx++ {
+		startOffset := logSize(logPath)
+		out, err := e.runOnce(ctx, dir, curArgv, logPath)
+		if err == nil || ctx.Err() != nil || idx >= len(fallbacks) || ports.IsBinaryNotFound(err) {
+			return out, err
+		}
+		excerpt := string(out) + "\n" + readLogSince(logPath, startOffset, 16<<10)
+		if !agent.IsQuotaError(err, excerpt) {
+			return out, err
+		}
+		nextArgv, herr := agent.HeadlessArgv(fallbacks[idx], prompt)
+		if herr != nil {
+			return out, herr
+		}
+		curArgv = nextArgv
+	}
+}
+
+func (e *ExecRunner) uniqueFallbacks(primary string) []string {
+	if len(e.Fallbacks) == 0 {
+		return nil
+	}
+	seen := map[string]bool{agent.Resolve(primary): true}
+	var out []string
+	for _, fb := range e.Fallbacks {
+		r := agent.Resolve(fb)
+		if r != "" && !seen[r] {
+			seen[r] = true
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (e *ExecRunner) runOnce(ctx context.Context, dir string, argv []string, logPath string) ([]byte, error) {
 	lookPath := e.LookPath
 	if lookPath == nil {
 		lookPath = exec.LookPath
@@ -827,6 +872,38 @@ func (e *ExecRunner) Run(ctx context.Context, dir string, argv []string, logPath
 		return stdout.Bytes(), fmt.Errorf("spec: %s: %w", argv[0], err)
 	}
 	return stdout.Bytes(), nil
+}
+
+func logSize(path string) int64 {
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return st.Size()
+}
+
+func readLogSince(path string, offset, maxBytes int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() <= offset {
+		return ""
+	}
+	start := offset
+	if st.Size()-start > maxBytes {
+		start = st.Size() - maxBytes
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return ""
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 // watch polls the agent's log mtime until stop is closed (i.e. cmd.Wait

@@ -2,14 +2,19 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuwa72/lead-cli/internal/adapters/git"
 	"github.com/kuwa72/lead-cli/internal/dispatch"
+	"github.com/kuwa72/lead-cli/internal/inbox"
 	"github.com/kuwa72/lead-cli/internal/ports"
+	"github.com/kuwa72/lead-cli/internal/spec"
 	"github.com/kuwa72/lead-cli/internal/state"
 	"github.com/kuwa72/lead-cli/internal/testutil"
 )
@@ -334,5 +339,96 @@ func TestResume_PreviousAgentBeatsInboxConfig(t *testing.T) {
 	}
 	if !strings.Contains(out, "Agent: devin") {
 		t.Errorf("recorded agent must beat config, got:\n%s", out)
+	}
+}
+
+func TestInboxConfigCallbacks_PreserveAgentsImplOnSettingsChange(t *testing.T) {
+	configDir := t.TempDir()
+	configFile := filepath.Join(configDir, "inbox-config.json")
+	cfg := inbox.Config{
+		Agent:     "claude",
+		Agents:    &inbox.AgentRoles{Impl: "codex"},
+		AgentMode: "batch",
+	}
+	d := &dispatch.Dispatcher{
+		Opts: dispatch.Options{
+			Agent:     cfg.ImplAgent(),
+			AgentMode: cfg.AgentMode,
+		},
+	}
+	var opts inbox.Options
+	bindInboxConfigCallbacks(&opts, &cfg, configDir, configFile, d, nil)
+
+	// Simulate inbox.Model.notifyConfigChange(): OnSettingsChange followed by OnConfigChange.
+	opts.OnSettingsChange(inbox.Config{
+		Agent:          "agy",
+		AgentMode:      "dangerous",
+		IssueCreation:  inbox.IssueCreationAI,
+		NotifyDisabled: true,
+	})
+	opts.OnConfigChange("agy", "dangerous")
+
+	if d.Opts.Agent != "codex" {
+		t.Errorf("d.Opts.Agent = %q, want codex (agents.impl must not be overwritten)", d.Opts.Agent)
+	}
+	if d.Opts.AgentMode != "dangerous" {
+		t.Errorf("d.Opts.AgentMode = %q, want dangerous", d.Opts.AgentMode)
+	}
+	raw, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatalf("read saved config: %v", err)
+	}
+	var saved inbox.Config
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("unmarshal saved config: %v", err)
+	}
+	if saved.Agent != "agy" || saved.ImplAgent() != "codex" {
+		t.Errorf("saved config = %+v, want shared=agy and impl=codex", saved)
+	}
+}
+
+func TestInboxConfigCallbacks_UpdateSharedAgentWhenImplUnset(t *testing.T) {
+	configDir := t.TempDir()
+	configFile := filepath.Join(configDir, "inbox-config.json")
+	cfg := inbox.Config{
+		Agent:     "claude",
+		AgentMode: "batch",
+	}
+	d := &dispatch.Dispatcher{
+		Opts: dispatch.Options{
+			Agent:     cfg.ImplAgent(),
+			AgentMode: cfg.AgentMode,
+		},
+	}
+	var opts inbox.Options
+	bindInboxConfigCallbacks(&opts, &cfg, configDir, configFile, d, nil)
+
+	opts.OnSettingsChange(inbox.Config{Agent: "gemini", AgentMode: "batch"})
+	opts.OnConfigChange("gemini", "batch")
+
+	if d.Opts.Agent != "gemini" {
+		t.Errorf("d.Opts.Agent = %q, want gemini when agents.impl is unset", d.Opts.Agent)
+	}
+}
+
+func TestSpecAgent_WiresFallbacksAndSayFailsOver(t *testing.T) {
+	runner := (Deps{}).specAgent(time.Second, 2*time.Second, "codex", "gemini")
+	er, ok := runner.(*spec.ExecRunner)
+	if !ok {
+		t.Fatalf("specAgent = %T, want *spec.ExecRunner", runner)
+	}
+	if !reflect.DeepEqual(er.Fallbacks, []string{"codex", "gemini"}) {
+		t.Errorf("Fallbacks = %v, want [codex gemini]", er.Fallbacks)
+	}
+
+	testutil.InstallDummy(t, "claude", `echo "429 Too Many Requests" >&2; exit 1`)
+	testutil.InstallDummy(t, "codex", `echo '[{"title":"t","body":"b"}]'`)
+	stateFile := filepath.Join(t.TempDir(), "state", "workflows.json")
+	writeInboxConfig(t, stateFile, `{"agent":"claude","agents":{"fallbacks":["codex"]}}`)
+	deps := Deps{Gh: &testutil.FakeGhClient{}, StateFile: stateFile, WorkDir: t.TempDir()}
+
+	out, err := executeSay(t, deps, "add failover", "--dry-run")
+	if err != nil {
+		t.Fatalf("say with fallback failed: %v\n%s", err, out)
 	}
 }
