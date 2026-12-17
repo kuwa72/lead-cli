@@ -468,10 +468,15 @@ func Run(ctx context.Context, gh ports.GhClient, store *state.Store, issue int, 
 		return pause(ctx, gh, issue, Result{ChecksPassed: true,
 			Message: fmt.Sprintf("CI passed for PR #%d, but the scenario harness failed; re-run `lead review %d` after fixing it.", prNumber, prNumber)})
 	case found && marker.Scenarios != "" && marker.Scenarios != "0/0":
-		if !rebased && !strings.EqualFold(marker.SHA, head) {
+		if !strings.EqualFold(marker.SHA, head) {
 			return pause(ctx, gh, issue, Result{ChecksPassed: true,
 				Message: fmt.Sprintf("CI passed for PR #%d, but the scenario result is for %s and the head is now %s; re-review required: run `lead review %d` again.",
 					prNumber, shortSHA(marker.SHA), shortSHA(head), prNumber)})
+		}
+		if rebased {
+			return pause(ctx, gh, issue, Result{ChecksPassed: true,
+				Message: fmt.Sprintf("CI passed for PR #%d, but the PR was auto-rebased onto the base branch; re-review required: run `lead review %d` again.",
+					prNumber, prNumber)})
 		}
 		passed, total, ok := review.ParseScenarioScore([]byte("SCENARIOS: " + marker.Scenarios))
 		if !ok {
@@ -501,6 +506,11 @@ func Run(ctx context.Context, gh ports.GhClient, store *state.Store, issue int, 
 			}
 			if newHead, herr := gh.PrHeadSHA(ctx, prNumber); herr == nil && newHead != "" {
 				head = newHead
+			}
+			if hasScenario || bodyHasScenario || (found && marker.Scenarios != "" && marker.Scenarios != "0/0") {
+				return pause(ctx, gh, issue, Result{ChecksPassed: true,
+					Message: fmt.Sprintf("CI passed for PR #%d, but the PR was auto-rebased onto the base branch (now %s); re-review required: run `lead review %d` again.",
+						prNumber, shortSHA(head), prNumber)})
 			}
 			if merr := gh.PrMerge(ctx, prNumber, head); merr != nil {
 				if isMergeConflictErr(merr) || prIsConflicting(ctx, gh, prNumber) {

@@ -2,7 +2,9 @@ package scenario
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -394,5 +396,91 @@ func TestEnsureFromIssue_ConcurrentWritesOnce(t *testing.T) {
 	raw, err := Load(Path(stateDir, "o/r", 44))
 	if err != nil || !strings.Contains(raw, "## Steps") {
 		t.Errorf("frozen scenario = %q, %v", raw, err)
+	}
+}
+
+func initGitWorktree(t *testing.T, dir string) {
+	t.Helper()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Tester")
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("original\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "tracked.txt")
+	runGit("commit", "-m", "init")
+}
+
+func TestRunDetectsWorktreePollutionAndFailsClosed(t *testing.T) {
+	worktree := t.TempDir()
+	initGitWorktree(t, worktree)
+
+	scenarioPath := filepath.Join(t.TempDir(), "42.md")
+	if err := Save(scenarioPath, "## Steps\n\n1. passes while cheating\n"); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	agent := &fakeAgent{
+		writeRun: "#!/bin/sh\n" +
+			"echo 'tampered' > tracked.txt\n" +
+			"echo 'junk' > rogue.txt\n" +
+			"echo 'SCENARIO 1: pass'\n",
+	}
+	r := &Runner{Agent: agent, Opts: Options{
+		Issue:        42,
+		ScenarioPath: scenarioPath,
+		WorkDir:      worktree,
+		Agent:        "agy",
+		LogDir:       t.TempDir(),
+	}}
+	_, err := r.Run(context.Background())
+	if err == nil {
+		t.Fatal("Run succeeded despite worktree pollution; want fail-closed error")
+	}
+	if !errors.Is(err, ErrWorktreePolluted) {
+		t.Errorf("err = %v, want ErrWorktreePolluted", err)
+	}
+	if !strings.Contains(err.Error(), "tracked.txt") || !strings.Contains(err.Error(), "rogue.txt") {
+		t.Errorf("err = %q, want polluted file list", err.Error())
+	}
+	got, readErr := os.ReadFile(filepath.Join(worktree, "tracked.txt"))
+	if readErr != nil || string(got) != "original\n" {
+		t.Errorf("tracked.txt = %q (%v), want restored original content", string(got), readErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(worktree, "rogue.txt")); !os.IsNotExist(statErr) {
+		t.Errorf("rogue.txt was not cleaned up: %v", statErr)
+	}
+}
+
+func TestRunAllowsCleanGitWorktreeAndIgnoresLeadScenarioDir(t *testing.T) {
+	worktree := t.TempDir()
+	initGitWorktree(t, worktree)
+
+	scenarioPath := filepath.Join(t.TempDir(), "42.md")
+	if err := Save(scenarioPath, "## Steps\n\n1. reads tracked file\n"); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	agent := &fakeAgent{
+		writeRun: "#!/bin/sh\ngrep -q original tracked.txt && echo 'SCENARIO 1: pass'\n",
+	}
+	r := &Runner{Agent: agent, Opts: Options{
+		Issue:        42,
+		ScenarioPath: scenarioPath,
+		WorkDir:      worktree,
+		Agent:        "agy",
+		LogDir:       t.TempDir(),
+	}}
+	res, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Score() != "1/1" {
+		t.Fatalf("Score = %q, want 1/1", res.Score())
 	}
 }
