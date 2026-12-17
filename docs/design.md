@@ -53,6 +53,28 @@ Issue一覧から2段階の選択（Issue選定→エージェント選定）を
   - PR作成直後のチェック未登録ラグ、force-push時のrun再生成、GitHub APIのコンフリクト非同期判定遅延を吸収。
   - 手動ポーリング連打によるAPI制限や待ちぼうけを防止。
 
+### 3.4 連続ワーカープール・コンフリクト耐性・ライブ Watchdog（#336, #337, #340）
+- **連続ワーカープール (`lead dispatch`)**:
+  - `Dispatcher.Loop` は `active` マップとスロット解放通知により、並列実行中の 1 件が完了した瞬間に再ポーリングして後続の `ready` Issue や `blocked-by` 解除済み Issue を即時投入する（`Dispatcher.Once` は単発バッチ完了を待つ同期契約を維持）。
+  - `workflow.Start` の `git fetch` / `git worktree add` 等の外部コマンド実行は `d.mu` ロック外で行い、重複起動防止の予約と完了後の `state.Store` 更新のみを同期する。
+- **コンフリクト耐性**:
+  - 新規ブランチは `origin/<base>` を fetch して分岐する。
+  - `lead land` はリポジトリ単位のランドロック (`AcquireLandLock`) で直列化し、CI・レビュー前に自動リベースおよびリベース後の PR HeadSHA 検証を行う。マージコンフリクト時は専用のリトライ予算 (`DefaultMaxConflictAttempts = 2`) で専用のリベース解消プロンプトを投入する。
+- **ライブ Watchdog & 構造化引継ぎ**:
+  - `ExecLauncher` 実行中も定期的にログを監視し、無出力タイムアウト (`stall_timeout`)・壁時計上限 (`max_runtime`)・同一エラーパターンの反復（Thrashing、既定 5 回）を検知するとプロセスグループごと停止する。
+  - 再試行や既存 PR 引き継ぎ時は、直近エラー・ログ末尾エラー要約・PR レビューコメント・`git diff --stat`・Issue コメントを構造化してプロンプトへ注入する。
+
+### 3.5 決定的レビュー事前検査・Fail-Closed シナリオ・計測（#338, #339）
+- **決定的 diff 検査 (`lead review`)**:
+  - LLM レビュー前に統一 diff を決定的解析し、テスト改ざん兆候（スキップ追加・テスト削除）と変更範囲を抽出し、160 KiB 予算（`DefaultMaxDiffBytes`）で重要ファイル優先のトランケーションを行う。
+  - レビュー出力は `### BLOCKERS` と `### ADVISORIES` に分離し、Blocker が 1 件以上あれば `VERDICT: needs-work` として扱う。
+- **シナリオ汚染検知 (`lead scenario`)**:
+  - シナリオ実行前後の worktree 状態を比較し、`.lead-scenario` 以外へのファイル変更・作成・削除があれば `ErrWorktreePolluted` として fail-closed で失敗させる。
+- **Failure Taxonomy・統計・証跡サマリ**:
+  - `runs.jsonl` に構造化された失敗理由（`ci_fail`, `review_needs_work`, `scenario_fail`, `scenario_error`, `merge_conflict`, `stall_timeout`, `thrashing_loop`, `rate_limit`, `guardrail`, `agent_error`, `postmerge_revert`）と JSONL ログ解析によるトークン数・コスト・ツール呼び出し回数を記録する。
+  - `lead stats` で `FirstPassRate` やエージェント別・失敗理由別の集計を算出し、`--suggest` で再発傾向に基づくハーネス改善提案を出力する。
+  - Inbox の Inspector 先頭には `Evidence & Status` サマリ（レビュー判定・シナリオ結果・Blocker 数・失敗理由・ログ活動要約）を表示する。
+
 ---
 
 ## 4. マルチエージェント・ローテーション戦略
@@ -61,7 +83,7 @@ Issue一覧から2段階の選択（Issue選定→エージェント選定）を
 - **`agy` (Antigravity CLI)**: デフォルトの標準エージェント。
 - **`claude` (Claude Code)**: 複雑なリファクタリングや高難度ロジックの実装。
 - **`codex`**: 軽量なスクリプト作成やクイックフィックス。
-- **`devin` / `gemini`**: タスクの性質やAPIクォータ/レートリミット時の代替。
+- **`devin` / `gemini` / `opencode`**: タスクの性質や API クォータ/レート制限時の代替。`inbox-config.json` の `agents.spec` / `agents.impl` / `agents.review` で役割別に指定でき、`agents.fallbacks` を設定すると `lead dispatch` や `lead say` がレート制限/クォータエラーを検知した際に自動で次のエージェントへフォールバックする。
 
 ### 4.1 エージェント起動モード仕様 (`--agent-mode`, Issue #83)
 
@@ -76,12 +98,9 @@ Issue一覧から2段階の選択（Issue選定→エージェント選定）を
 
 ---
 
-## 5. ロードマップ & 今後のIssue候補
+## 5. 今後の改善方向
 
-次のセッションで着手すべき改善点：
-1. **Worktree分離機能の追加**: 同一リポジトリ内で複数Issueを並行して複数エージェントに作業させるための `git worktree` 自動作成・削除オプション。
-2. **エージェント自動ローテーション/フォールバック**: レートリミット（429）やエラー検知時に自動でセカンダリエージェントを起動する仕組み。
-3. **Issueステータス・ラベル自動更新**: `in-progress` などのラベル付与および進捗トラッキング。
+主要機能（`git worktree` 分離、連続ワーカープール、`agents.fallbacks` 自動フォールバック、独立レビュー、統計・失敗分類）は実装済み。引き続き、実行安定性・観察性・配布体験の改善を Issue 駆動で進める。
 
 ---
 

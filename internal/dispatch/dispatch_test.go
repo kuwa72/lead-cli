@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ import (
 // fakeGit records worktree operations and materializes worktree dirs so the
 // launcher has a real cwd to point at.
 type fakeGit struct {
+	mu       sync.Mutex
 	root     string
 	origin   string
 	diffStat string
@@ -38,11 +40,15 @@ func (g *fakeGit) CreateBranch(repoDir, branch string) error {
 	return errors.New("dispatch must use worktrees, not in-place branches")
 }
 func (g *fakeGit) WorktreeAdd(repoDir, path, branch string) error {
+	g.mu.Lock()
 	g.Added = append(g.Added, path)
+	g.mu.Unlock()
 	return os.MkdirAll(path, 0o755)
 }
 func (g *fakeGit) WorktreeAddDetached(repoDir, path, commit string) error {
+	g.mu.Lock()
 	g.Added = append(g.Added, path)
+	g.mu.Unlock()
 	return os.MkdirAll(path, 0o755)
 }
 func (g *fakeGit) HeadSHA(dir string) (string, error)      { return "", nil }
@@ -51,7 +57,9 @@ func (g *fakeGit) EnsureCommit(repoDir, sha string) error  { return nil }
 func (g *fakeGit) Revert(dir, sha string) error            { return nil }
 func (g *fakeGit) Push(dir, remote, refspec string) error  { return nil }
 func (g *fakeGit) WorktreeRemove(repoDir, path string, force bool) error {
+	g.mu.Lock()
 	g.Removed = append(g.Removed, path)
+	g.mu.Unlock()
 	return os.RemoveAll(path)
 }
 func (g *fakeGit) OriginURL(repoDir string) string                   { return g.origin }
@@ -290,15 +298,14 @@ func TestOnce_RefillsSlotAsSoonAsOneFinishes(t *testing.T) {
 	d, gh, _, l := newFixture(t, 1, 2, 3)
 	d.Opts.Parallel = 2
 	release := map[int]chan struct{}{1: make(chan struct{}), 2: make(chan struct{}), 3: make(chan struct{})}
-	var ghMu sync.Mutex
 	l.OnWait = func(c launchCall) error {
 		n := issueOf(c)
 		<-release[n]
-		ghMu.Lock()
-		defer ghMu.Unlock()
-		iss := gh.Issues[n]
-		iss.State = "CLOSED"
-		gh.Issues[n] = iss
+		gh.WithLock(func() {
+			iss := gh.Issues[n]
+			iss.State = "CLOSED"
+			gh.Issues[n] = iss
+		})
 		return nil
 	}
 
@@ -634,7 +641,7 @@ func TestLoop_CancelDoesNotKillAgent(t *testing.T) {
 		if err != nil {
 			t.Fatalf("store Get: %v", err)
 		}
-		if ok && w.PID > 0 {
+		if ok && w.PID > 0 && strings.Contains(testutil.LogText(t, argLog), "do the thing") {
 			pid = w.PID
 			return true
 		}
@@ -1420,9 +1427,11 @@ func TestLoop_WakeTriggersImmediatePass(t *testing.T) {
 
 	launched := make(chan struct{}, 1)
 	l.OnWait = func(c launchCall) error {
-		iss := gh.Issues[7]
-		iss.State = "CLOSED"
-		gh.Issues[7] = iss
+		gh.WithLock(func() {
+			iss := gh.Issues[7]
+			iss.State = "CLOSED"
+			gh.Issues[7] = iss
+		})
 		select {
 		case launched <- struct{}{}:
 		default:
@@ -1436,8 +1445,10 @@ func TestLoop_WakeTriggersImmediatePass(t *testing.T) {
 	}()
 
 	time.Sleep(30 * time.Millisecond)
-	gh.Issues[7] = ports.Issue{Number: 7, Title: "wake test", Body: "body", State: "OPEN"}
-	gh.Labeled["ready"] = []ports.IssueSummary{{Number: 7, Title: "wake test"}}
+	gh.WithLock(func() {
+		gh.Issues[7] = ports.Issue{Number: 7, Title: "wake test", Body: "body", State: "OPEN"}
+		gh.Labeled["ready"] = []ports.IssueSummary{{Number: 7, Title: "wake test"}}
+	})
 	d.Wake()
 
 	select {
@@ -1985,6 +1996,352 @@ func TestOnce_RecordsStallFailureReasonToLedger(t *testing.T) {
 		t.Fatalf("records = %+v, want failure_reason=%q", recs, ledger.FailureStallTimeout)
 	}
 }
+
+func TestLoop_ContinuousSlotRefillOnEarlyCompletionAndUnblock(t *testing.T) {
+	d, gh, _, l := newFixture(t, 1, 2)
+	d.Opts.Parallel = 2
+
+	// #3 starts ready but blocked-by #2.
+	gh.WithLock(func() {
+		gh.Issues[3] = ports.Issue{Number: 3, Title: "unblocked third", Body: "body", State: "OPEN"}
+		gh.Labeled["ready"] = append(gh.Labeled["ready"], ports.IssueSummary{
+			Number:    3,
+			Title:     "unblocked third",
+			BlockedBy: []ports.IssueDependency{{Number: 2, State: "OPEN"}},
+		})
+	})
+
+	release1 := make(chan struct{})
+	started1 := make(chan struct{}, 1)
+	done1 := make(chan struct{}, 1)
+	done2 := make(chan struct{}, 1)
+	done3 := make(chan struct{}, 1)
+	done4 := make(chan struct{}, 1)
+
+	l.OnWait = func(c launchCall) error {
+		n := issueOf(c)
+		switch n {
+		case 1:
+			select {
+			case started1 <- struct{}{}:
+			default:
+			}
+			<-release1
+			gh.WithLock(func() {
+				iss := gh.Issues[1]
+				iss.State = "CLOSED"
+				gh.Issues[1] = iss
+				gh.Labeled["ready"] = filterSummary(gh.Labeled["ready"], 1)
+			})
+			select {
+			case done1 <- struct{}{}:
+			default:
+			}
+		case 2:
+			gh.WithLock(func() {
+				iss := gh.Issues[2]
+				iss.State = "CLOSED"
+				gh.Issues[2] = iss
+				// Closing #2 unblocks #3.
+				var next []ports.IssueSummary
+				for _, s := range gh.Labeled["ready"] {
+					if s.Number == 2 {
+						continue
+					}
+					if s.Number == 3 {
+						s.BlockedBy = []ports.IssueDependency{{Number: 2, State: "CLOSED"}}
+					}
+					next = append(next, s)
+				}
+				gh.Labeled["ready"] = next
+			})
+			select {
+			case done2 <- struct{}{}:
+			default:
+			}
+		case 3:
+			gh.WithLock(func() {
+				iss := gh.Issues[3]
+				iss.State = "CLOSED"
+				gh.Issues[3] = iss
+				gh.Labeled["ready"] = filterSummary(gh.Labeled["ready"], 3)
+			})
+			select {
+			case done3 <- struct{}{}:
+			default:
+			}
+		case 4:
+			gh.WithLock(func() {
+				iss := gh.Issues[4]
+				iss.State = "CLOSED"
+				gh.Issues[4] = iss
+				gh.Labeled["ready"] = filterSummary(gh.Labeled["ready"], 4)
+			})
+			select {
+			case done4 <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	loopErr := make(chan error, 1)
+	go func() {
+		loopErr <- d.Loop(ctx, 10*time.Second)
+	}()
+
+	select {
+	case <-started1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("#1 did not start")
+	}
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("#2 did not finish")
+	}
+
+	// #3 (unblocked by #2) must start and finish while #1 is still blocked on release1.
+	select {
+	case <-done3:
+	case <-time.After(2 * time.Second):
+		t.Fatal("#3 did not refill the slot freed by #2 while #1 was still running")
+	}
+
+	// A newly added ready issue #4 must also run in the freed slot without waiting for #1.
+	gh.WithLock(func() {
+		gh.Issues[4] = ports.Issue{Number: 4, Title: "newly ready fourth", Body: "body", State: "OPEN"}
+		gh.Labeled["ready"] = append(gh.Labeled["ready"], ports.IssueSummary{Number: 4, Title: "newly ready fourth"})
+	})
+	d.Wake()
+	select {
+	case <-done4:
+	case <-time.After(2 * time.Second):
+		t.Fatal("#4 did not run while #1 was still running")
+	}
+
+	select {
+	case <-done1:
+		t.Fatal("#1 finished before release1 was closed")
+	default:
+	}
+
+	close(release1)
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("#1 did not finish after release1")
+	}
+
+	waitFor(t, "all 4 runs settled in ledger", func() bool {
+		recs, err := ledger.Read(ledger.Path(d.Store.Path))
+		if err != nil || len(recs) != 4 {
+			return false
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return len(d.starting) == 0
+	})
+
+	cancel()
+	select {
+	case err := <-loopErr:
+		if err != nil {
+			t.Fatalf("Loop: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Loop did not exit after cancel")
+	}
+}
+
+func filterSummary(items []ports.IssueSummary, remove int) []ports.IssueSummary {
+	var out []ports.IssueSummary
+	for _, s := range items {
+		if s.Number != remove {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+type blockingStartGit struct {
+	*fakeGit
+	onWorktreeAddFrom func(path, branch string) error
+}
+
+func (g *blockingStartGit) Fetch(dir, remote, ref string) error { return nil }
+func (g *blockingStartGit) ResolveDefaultBase(dir string) string  { return "main" }
+func (g *blockingStartGit) CreateBranchFrom(dir, branch, startPoint string) error {
+	return g.fakeGit.CreateBranch(dir, branch)
+}
+func (g *blockingStartGit) WorktreeAddFrom(repoDir, path, branch, startPoint string) error {
+	if g.onWorktreeAddFrom != nil {
+		if err := g.onWorktreeAddFrom(path, branch); err != nil {
+			return err
+		}
+	}
+	return g.fakeGit.WorktreeAdd(repoDir, path, branch)
+}
+
+func TestRunOne_WorkflowStartDoesNotHoldDispatcherLock(t *testing.T) {
+	d, gh, fg, l := newFixture(t, 1, 2)
+	d.Opts.Parallel = 2
+
+	start1Entered := make(chan struct{}, 1)
+	releaseStart1 := make(chan struct{})
+	d.Git = &blockingStartGit{
+		fakeGit: fg,
+		onWorktreeAddFrom: func(path, branch string) error {
+			if strings.Contains(path, "issue-1") {
+				select {
+				case start1Entered <- struct{}{}:
+				default:
+				}
+				<-releaseStart1
+			}
+			return nil
+		},
+	}
+
+	done2 := make(chan struct{}, 1)
+	l.OnWait = func(c launchCall) error {
+		n := issueOf(c)
+		gh.WithLock(func() {
+			iss := gh.Issues[n]
+			iss.State = "CLOSED"
+			gh.Issues[n] = iss
+		})
+		if n == 2 {
+			select {
+			case done2 <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	}
+
+	onceDone := make(chan Report, 1)
+	go func() {
+		rep, err := d.Once(context.Background())
+		if err != nil {
+			t.Errorf("Once: %v", err)
+		}
+		onceDone <- rep
+	}()
+
+	select {
+	case <-start1Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("#1 did not enter workflow.Start")
+	}
+
+	// While #1 is blocked inside workflow.Start, d.mu must NOT be held:
+	// RunningCount, Wake, and #2's workflow.Start + launch + completion must proceed immediately.
+	rcDone := make(chan error, 1)
+	go func() {
+		_, err := d.RunningCount()
+		rcDone <- err
+	}()
+	select {
+	case err := <-rcDone:
+		if err != nil {
+			t.Fatalf("RunningCount: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("RunningCount blocked on d.mu while #1 was in workflow.Start")
+	}
+
+	wakeDone := make(chan struct{}, 1)
+	go func() {
+		d.Wake()
+		close(wakeDone)
+	}()
+	select {
+	case <-wakeDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Wake blocked on d.mu while #1 was in workflow.Start")
+	}
+
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("#2 blocked while #1 was in workflow.Start")
+	}
+
+	// Duplicate concurrent runOne for #1 must be rejected via reservation under d.mu.
+	dupRes := d.runOne(context.Background(), d.Opts.withDefaults(), 1)
+	if dupRes.Outcome != OutcomeError || dupRes.Err == nil {
+		t.Fatalf("duplicate concurrent runOne(#1) = %+v, want OutcomeError", dupRes)
+	}
+
+	close(releaseStart1)
+	select {
+	case rep := <-onceDone:
+		if len(rep.Results) != 2 {
+			t.Fatalf("results = %+v, want 2", rep.Results)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Once did not finish after releasing #1")
+	}
+}
+
+func TestLoop_CancelExitsCleanlyWithoutGoroutineLeak(t *testing.T) {
+	d, _, _, l := newFixture(t, 1, 2, 3)
+	d.Opts.Parallel = 2
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var activeWorkers atomic.Int32
+	twoActive := make(chan struct{}, 1)
+
+	l.OnWait = func(c launchCall) error {
+		cur := activeWorkers.Add(1)
+		defer activeWorkers.Add(-1)
+		if cur == 2 {
+			select {
+			case twoActive <- struct{}{}:
+			default:
+			}
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	loopErr := make(chan error, 1)
+	go func() {
+		loopErr <- d.Loop(ctx, 20*time.Millisecond)
+	}()
+
+	select {
+	case <-twoActive:
+	case <-time.After(2 * time.Second):
+		t.Fatal("two workers did not become active")
+	}
+
+	cancel()
+	select {
+	case err := <-loopErr:
+		if err != nil {
+			t.Fatalf("Loop: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Loop did not return on cancel")
+	}
+
+	waitFor(t, "all worker goroutines exit after cancel", func() bool {
+		if activeWorkers.Load() != 0 {
+			return false
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return len(d.starting) == 0
+	})
+	if l.count() != 2 {
+		t.Errorf("launch count = %d, want 2 (#3 must not start after cancel)", l.count())
+	}
+}
+
 
 
 

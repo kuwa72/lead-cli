@@ -1,14 +1,9 @@
-// Package cli defines lead's command skeleton (issue #39).
+// Package cli defines lead's cobra command tree and subcommand wiring.
 //
 // Framework decision: cobra (see docs/rfc-26-distribution.md §6.3, §10 item 1).
 // Rationale: `lead completion <bash|zsh|fish|powershell>` generation comes for
-// free, the help体系 is uniform, and future subcommands (e.g. `server`/`api`
-// for #48) nest naturally. The cost is two small deps (cobra, pflag).
-//
-// `setup`/`doctor`/`update` are honest stubs here: their RunE returns
-// a "not yet implemented" error pointing at the implementing issue (#44).
-// `work` without an issue number needs the #37 TUI; with a number it
-// performs branch/worktree/state handling (agent dispatch lands in #37).
+// free, the help体系 is uniform, and subcommands (including `server`/`api`)
+// nest naturally. The cost is two small deps (cobra, pflag).
 package cli
 
 import (
@@ -67,10 +62,6 @@ type VersionInfo struct {
 
 func (v VersionInfo) String() string {
 	return fmt.Sprintf("lead version %s (commit: %s, built: %s)", v.Version, v.Commit, v.Date)
-}
-
-func notImplemented(issue int) error {
-	return fmt.Errorf("not yet implemented (see #%d)", issue)
 }
 
 // GitRunner abstracts the git operations `work`/`clean` need.
@@ -331,7 +322,7 @@ Without a subcommand lead opens the inbox (docs/rfc-inbox-ux.md §5): the
 needs-review / blocked issues plus locally derived merged/running sections,
 with single-key approve (a), edit-and-approve (e), reject (x), comment (t).
 It needs an interactive terminal; use --help for the subcommand list.`,
-		SilenceUsage: true, // runtime/stub errors print the error, not full usage
+		SilenceUsage: true, // runtime errors print the error, not full usage
 		// Historical #35 behavior: bare `lead --version`/`-v` prints the same
 		// stamped string as `lead version` (cobra's built-in --version flag
 		// cannot take a shorthand or custom template output, so handle it here).

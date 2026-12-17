@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/kuwa72/lead-cli/internal/adapters/git"
 	"github.com/kuwa72/lead-cli/internal/ports"
@@ -47,6 +48,9 @@ type StartOptions struct {
 	Worktree   string // "" = none, "auto" = <repo>/.worktrees/issue-<n>[-<part>]
 	WorkDir    string // repo context (required)
 	AgentMode  string // interactive|batch|dangerous
+	// StoreLock, when non-nil, serializes store.Get/Upsert at the end of Start
+	// while keeping git/fetch/worktree operations unlocked.
+	StoreLock sync.Locker
 }
 
 // BaseBranchGit is optionally implemented by GitRunner so Start can branch
@@ -130,13 +134,17 @@ func Start(ctx context.Context, g GitRunner, store *state.Store, opts StartOptio
 		}
 	}
 
-	existing, ok, err := store.Get(number, opts.Part)
-	if err != nil {
-		return StartResult{}, fmt.Errorf("work #%d: %w", number, err)
-	}
 	repo := g.OriginURL(repoRoot)
 	if repo == "" {
 		repo = "local"
+	}
+	if opts.StoreLock != nil {
+		opts.StoreLock.Lock()
+		defer opts.StoreLock.Unlock()
+	}
+	existing, ok, err := store.Get(number, opts.Part)
+	if err != nil {
+		return StartResult{}, fmt.Errorf("work #%d: %w", number, err)
 	}
 	w := state.Workflow{
 		Repository: repo,

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,6 +98,8 @@ type IssueComment struct {
 
 // FakeGhClient is an in-memory ports.GhClient for core-logic unit tests.
 type FakeGhClient struct {
+	mu sync.Mutex
+
 	Summaries []ports.IssueSummary
 	Issues    map[int]ports.Issue
 	ListErr   error
@@ -269,9 +273,19 @@ type EditCall struct {
 	Body   string
 }
 
+// WithLock runs fn while holding f's internal mutex so concurrent tests can
+// safely inspect or mutate canned state alongside running dispatchers.
+func (f *FakeGhClient) WithLock(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn()
+}
+
 // IssueCreate records the call and returns a sequential number/URL
 // (or CreateErr).
 func (f *FakeGhClient) IssueCreate(ctx context.Context, title, body string, labels []string) (ports.IssueRef, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.Created = append(f.Created, CreateCall{Title: title, Body: body, Labels: append([]string(nil), labels...)})
 	if f.CreateErr != nil {
 		return ports.IssueRef{}, f.CreateErr
@@ -286,15 +300,19 @@ func (f *FakeGhClient) IssueCreate(ctx context.Context, title, body string, labe
 
 // IssueComments returns CommentsByNo[number] (or CommentsErr) and records the call.
 func (f *FakeGhClient) IssueComments(ctx context.Context, number int) ([]ports.Comment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.CommentsCalls = append(f.CommentsCalls, number)
 	if f.CommentsErr != nil {
 		return nil, f.CommentsErr
 	}
-	return f.CommentsByNo[number], nil
+	return slices.Clone(f.CommentsByNo[number]), nil
 }
 
 // IssueEdit records the call (or returns EditErr).
 func (f *FakeGhClient) IssueEdit(ctx context.Context, number int, title, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.Edits = append(f.Edits, EditCall{Number: number, Title: title, Body: body})
 	return f.EditErr
 }
@@ -307,6 +325,8 @@ type BodyEdit struct {
 
 // IssueEditBody records the call (or returns EditBodyErr).
 func (f *FakeGhClient) IssueEditBody(ctx context.Context, number int, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.EditedBodies = append(f.EditedBodies, BodyEdit{Number: number, Body: body})
 	return f.EditBodyErr
 }
@@ -321,15 +341,19 @@ var _ ports.GhClient = (*FakeGhClient)(nil)
 
 // ListByLabel returns Labeled[label] (or LabelListErr) and records the call.
 func (f *FakeGhClient) ListByLabel(ctx context.Context, label string) ([]ports.IssueSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.LabelListCalls = append(f.LabelListCalls, label)
 	if f.LabelListErr != nil {
 		return nil, f.LabelListErr
 	}
-	return f.Labeled[label], nil
+	return slices.Clone(f.Labeled[label]), nil
 }
 
 // SubIssues returns SubIssueLists[number] (or SubIssuesErr) and records the call.
 func (f *FakeGhClient) SubIssues(ctx context.Context, number int) (ports.SubIssueList, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.SubIssuesCalls = append(f.SubIssuesCalls, number)
 	if f.SubIssuesErr != nil {
 		return ports.SubIssueList{}, f.SubIssuesErr
@@ -339,38 +363,48 @@ func (f *FakeGhClient) SubIssues(ctx context.Context, number int) (ports.SubIssu
 
 // ListMergedSince returns Merged (or MergedErr) and records the call.
 func (f *FakeGhClient) ListMergedSince(ctx context.Context, since time.Time) ([]ports.MergedIssue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.MergedCalls++
 	f.MergedSince = append(f.MergedSince, since)
 	if f.MergedErr != nil {
 		return nil, f.MergedErr
 	}
-	return f.Merged, nil
+	return slices.Clone(f.Merged), nil
 }
 
 // IssueAddLabel records the call (or returns LabelErr).
 func (f *FakeGhClient) IssueAddLabel(ctx context.Context, number int, label string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.AddedLabels = append(f.AddedLabels, LabelCall{Number: number, Label: label})
 	return f.LabelErr
 }
 
 // IssueRemoveLabel records the call (or returns LabelErr).
 func (f *FakeGhClient) IssueRemoveLabel(ctx context.Context, number int, label string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.RemovedLabels = append(f.RemovedLabels, LabelCall{Number: number, Label: label})
 	return f.LabelErr
 }
 
 // PrFiles returns Files (or FilesErr) and records the call.
 func (f *FakeGhClient) PrFiles(ctx context.Context, pr int) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.FilesCalls = append(f.FilesCalls, pr)
 	if f.FilesErr != nil {
 		return nil, f.FilesErr
 	}
-	return f.Files, nil
+	return slices.Clone(f.Files), nil
 }
 
 // PrNumberForBranch returns PRByBranch[branch] (0 = no open PR) or
 // PRByBranchErr and records the lookup.
 func (f *FakeGhClient) PrNumberForBranch(ctx context.Context, branch string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.PRByBranchCalls = append(f.PRByBranchCalls, branch)
 	if f.PRByBranchErr != nil {
 		return 0, f.PRByBranchErr
@@ -380,6 +414,8 @@ func (f *FakeGhClient) PrNumberForBranch(ctx context.Context, branch string) (in
 
 // RepoDefaultBranch returns DefaultBranch ("main" when empty) or DefaultBranchErr.
 func (f *FakeGhClient) RepoDefaultBranch(ctx context.Context, repo string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.DefaultBranchErr != nil {
 		return "", f.DefaultBranchErr
 	}
@@ -391,21 +427,27 @@ func (f *FakeGhClient) RepoDefaultBranch(ctx context.Context, repo string) (stri
 
 // RepoLabels returns RepoLabelNames (or RepoLabelNamesErr) and records the call.
 func (f *FakeGhClient) RepoLabels(ctx context.Context, repo string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.RepoLabelsCalls = append(f.RepoLabelsCalls, repo)
 	if f.RepoLabelNamesErr != nil {
 		return nil, f.RepoLabelNamesErr
 	}
-	return f.RepoLabelNames, nil
+	return slices.Clone(f.RepoLabelNames), nil
 }
 
 // RepoCreateLabel records the call (or returns CreateLabelErr).
 func (f *FakeGhClient) RepoCreateLabel(ctx context.Context, repo string, label ports.LabelDefinition) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.CreatedLabels = append(f.CreatedLabels, label)
 	return f.CreateLabelErr
 }
 
 // BranchProtection returns Protection (or ProtectionErr) and records the call.
 func (f *FakeGhClient) BranchProtection(ctx context.Context, repo, branch string) (ports.BranchProtection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.ProtectionCalls = append(f.ProtectionCalls, repo+"@"+branch)
 	if f.ProtectionErr != nil {
 		return ports.BranchProtection{}, f.ProtectionErr
@@ -415,16 +457,20 @@ func (f *FakeGhClient) BranchProtection(ctx context.Context, repo, branch string
 
 // ListOpen returns Summaries (or ListErr) and records the call.
 func (f *FakeGhClient) ListOpen(ctx context.Context) ([]ports.IssueSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.ListCalls++
 	if f.ListErr != nil {
 		return nil, f.ListErr
 	}
-	return f.Summaries, nil
+	return slices.Clone(f.Summaries), nil
 }
 
 // View returns Issues[number] (or ViewErr / unknown-number error)
 // and records the call.
 func (f *FakeGhClient) View(ctx context.Context, number int) (ports.Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.ViewCalls = append(f.ViewCalls, number)
 	if f.ViewErr != nil {
 		return ports.Issue{}, f.ViewErr
@@ -438,6 +484,8 @@ func (f *FakeGhClient) View(ctx context.Context, number int) (ports.Issue, error
 
 // PrChecks returns the sequenced or static checks and records the call.
 func (f *FakeGhClient) PrChecks(ctx context.Context, pr int) ([]ports.PRCheck, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	call := f.ChecksCalls
 	f.ChecksCalls++
 	if f.ChecksErr != nil {
@@ -447,13 +495,15 @@ func (f *FakeGhClient) PrChecks(ctx context.Context, pr int) ([]ports.PRCheck, e
 		if call >= len(f.ChecksSeq) {
 			call = len(f.ChecksSeq) - 1
 		}
-		return f.ChecksSeq[call], nil
+		return slices.Clone(f.ChecksSeq[call]), nil
 	}
-	return f.Checks, nil
+	return slices.Clone(f.Checks), nil
 }
 
 // PrInfo returns the canned PR and records the call.
 func (f *FakeGhClient) PrInfo(ctx context.Context, pr int) (ports.PRInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.PRCalls = append(f.PRCalls, pr)
 	if f.PRErr != nil {
 		return ports.PRInfo{}, f.PRErr
@@ -463,6 +513,8 @@ func (f *FakeGhClient) PrInfo(ctx context.Context, pr int) (ports.PRInfo, error)
 
 // PrHeadBranch returns PR.HeadRefName.
 func (f *FakeGhClient) PrHeadBranch(ctx context.Context, pr int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.PRErr != nil {
 		return "", f.PRErr
 	}
@@ -475,6 +527,8 @@ func (f *FakeGhClient) PrHeadBranch(ctx context.Context, pr int) (string, error)
 // PrBody returns PrBodies[pr] (or PrBodyErr / unknown-number error)
 // and records the call.
 func (f *FakeGhClient) PrBody(ctx context.Context, pr int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.PrBodyCalls = append(f.PrBodyCalls, pr)
 	if f.PrBodyErr != nil {
 		return "", f.PrBodyErr
@@ -488,6 +542,8 @@ func (f *FakeGhClient) PrBody(ctx context.Context, pr int) (string, error) {
 // PrDiff returns PrDiffs[pr] (or PrDiffErr / unknown-number error)
 // and records the call.
 func (f *FakeGhClient) PrDiff(ctx context.Context, pr int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.PrDiffCalls = append(f.PrDiffCalls, pr)
 	f.CallOrder = append(f.CallOrder, "PrDiff")
 	if f.PrDiffErr != nil {
@@ -501,6 +557,8 @@ func (f *FakeGhClient) PrDiff(ctx context.Context, pr int) (string, error) {
 
 // PrHeadSHA returns PRHeadSHA (or PRHeadSHAErr) and records the call.
 func (f *FakeGhClient) PrHeadSHA(ctx context.Context, pr int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.PRHeadSHACalls = append(f.PRHeadSHACalls, pr)
 	f.CallOrder = append(f.CallOrder, "PrHeadSHA")
 	if f.PRHeadSHAErr != nil {
@@ -511,6 +569,8 @@ func (f *FakeGhClient) PrHeadSHA(ctx context.Context, pr int) (string, error) {
 
 // PrMergeCommit returns PRMergeCommit (or PRMergeCommitErr).
 func (f *FakeGhClient) PrMergeCommit(ctx context.Context, pr int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.PRMergeCommitErr != nil {
 		return "", f.PRMergeCommitErr
 	}
@@ -519,24 +579,30 @@ func (f *FakeGhClient) PrMergeCommit(ctx context.Context, pr int) (string, error
 
 // PrComments returns PRThread (or PRThreadErr) and records the call.
 func (f *FakeGhClient) PrComments(ctx context.Context, pr int) ([]ports.Comment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.PRThreadCalls = append(f.PRThreadCalls, pr)
 	if f.PRThreadErr != nil {
 		return nil, f.PRThreadErr
 	}
-	return f.PRThread, nil
+	return slices.Clone(f.PRThread), nil
 }
 
 // PrLabels returns PRLabels (or PRLabelsErr) and records the call.
 func (f *FakeGhClient) PrLabels(ctx context.Context, pr int) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.PRLabelCalls = append(f.PRLabelCalls, pr)
 	if f.PRLabelsErr != nil {
 		return nil, f.PRLabelsErr
 	}
-	return f.PRLabels, nil
+	return slices.Clone(f.PRLabels), nil
 }
 
 // PrComment records the call (or returns PRCommentErr).
 func (f *FakeGhClient) PrComment(ctx context.Context, pr int, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.PRComments = append(f.PRComments, IssueComment{Number: pr, Body: body})
 	return f.PRCommentErr
 }
@@ -544,6 +610,8 @@ func (f *FakeGhClient) PrComment(ctx context.Context, pr int, body string) error
 // PrMerge records the call (or returns MergeErr). MergeHeads records the
 // --match-head-commit value for each merge (issue #250).
 func (f *FakeGhClient) PrMerge(ctx context.Context, pr int, headSHA string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.MergeCalls = append(f.MergeCalls, pr)
 	f.MergeHeads = append(f.MergeHeads, headSHA)
 	return f.MergeErr
@@ -551,6 +619,8 @@ func (f *FakeGhClient) PrMerge(ctx context.Context, pr int, headSHA string) erro
 
 // PrCreate records the call and returns NextPR (default 201).
 func (f *FakeGhClient) PrCreate(ctx context.Context, head, base, title, body string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.PRCreates = append(f.PRCreates, PrCreateCall{Head: head, Base: base, Title: title, Body: body})
 	if f.PRCreateErr != nil {
 		return 0, f.PRCreateErr
@@ -563,45 +633,61 @@ func (f *FakeGhClient) PrCreate(ctx context.Context, head, base, title, body str
 
 // PrAutoMerge records the call.
 func (f *FakeGhClient) PrAutoMerge(ctx context.Context, pr int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.AutoMergeCalls = append(f.AutoMergeCalls, pr)
 	return f.PRAutoMergeErr
 }
 
 // RepoAllowsAutoMerge returns the canned repo setting.
 func (f *FakeGhClient) RepoAllowsAutoMerge(ctx context.Context, repo string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.AutoMergeRepos = append(f.AutoMergeRepos, repo)
 	return f.AutoMergeAllowed, f.AutoMergeErr
 }
 
 // IssueClose records the call (or returns CloseErr).
 func (f *FakeGhClient) IssueClose(ctx context.Context, number int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.Closed = append(f.Closed, number)
 	return f.CloseErr
 }
 
 // IssueComment records the call (or returns CommentErr).
 func (f *FakeGhClient) IssueComment(ctx context.Context, number int, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.Comments = append(f.Comments, IssueComment{Number: number, Body: body})
 	return f.CommentErr
 }
 
 // AuthStatus returns AuthErr (nil = authenticated).
 func (f *FakeGhClient) AuthStatus(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.AuthErr
 }
 
 // ApiUser returns the canned login (or ApiUserErr).
 func (f *FakeGhClient) ApiUser(ctx context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.ApiUserLogin, f.ApiUserErr
 }
 
 // LatestReleaseTag returns the canned tag (or LatestErr).
 func (f *FakeGhClient) LatestReleaseTag(ctx context.Context, repo string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.LatestTag, f.LatestErr
 }
 
 // BrowseIssue records the call (or returns BrowseErr).
 func (f *FakeGhClient) BrowseIssue(ctx context.Context, number int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.Browsed = append(f.Browsed, number)
 	return f.BrowseErr
 }
