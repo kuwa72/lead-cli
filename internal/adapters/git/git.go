@@ -12,8 +12,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/kuwa72/lead-cli/internal/ports"
+)
+
+const (
+	defaultFetchTimeout  = 15 * time.Second
+	defaultGitSSHCommand = "ssh -o BatchMode=yes -o ConnectTimeout=10"
 )
 
 // Runner calls the `git` CLI. Zero value is usable.
@@ -22,6 +29,8 @@ type Runner struct {
 	Bin string
 	// LookPath resolves the binary; defaults to exec.LookPath.
 	LookPath func(name string) (string, error)
+	// FetchTimeout bounds Fetch execution; <= 0 uses defaultFetchTimeout.
+	FetchTimeout time.Duration
 }
 
 // New returns a Runner with defaults.
@@ -48,6 +57,18 @@ func (r *Runner) run(ctx context.Context, dir string, args ...string) ([]byte, e
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
+	cmd.Env = nonInteractiveEnv(os.Environ())
+	if ctx.Done() != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			return cmd.Process.Kill()
+		}
+		cmd.WaitDelay = 2 * time.Second
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -101,8 +122,7 @@ func (r *Runner) BranchExists(repoDir, branch string) (bool, error) {
 
 // CreateBranch checks out branch (creating or resetting it, idempotent).
 func (r *Runner) CreateBranch(repoDir, branch string) error {
-	_, err := r.run(context.Background(), repoDir, "checkout", "-B", branch)
-	return err
+	return r.CreateBranchFrom(repoDir, branch, "")
 }
 
 // CheckoutBranch checks out existing branch without resetting or creating.
@@ -168,6 +188,12 @@ func (r *Runner) WorktreeList(repoDir string) ([]WorktreeInfo, error) {
 // WorktreeAdd creates a worktree at path on branch (creating the branch
 // when needed). Re-adding an existing registered path is idempotent.
 func (r *Runner) WorktreeAdd(repoDir, path, branch string) error {
+	return r.WorktreeAddFrom(repoDir, path, branch, "")
+}
+
+// WorktreeAddFrom adds a worktree at path checking out branch (creating it from
+// startPoint when non-empty and the branch does not yet exist).
+func (r *Runner) WorktreeAddFrom(repoDir, path, branch, startPoint string) error {
 	for _, w := range mustList(r, repoDir) {
 		if samePath(w.Path, path) {
 			return nil // already registered: idempotent success
@@ -180,11 +206,43 @@ func (r *Runner) WorktreeAdd(repoDir, path, branch string) error {
 	args := []string{"worktree", "add", path}
 	if !exists {
 		args = append(args, "-b", branch)
+		if startPoint != "" {
+			args = append(args, startPoint)
+		}
 	} else {
 		args = append(args, branch)
 	}
 	_, err = r.run(context.Background(), repoDir, args...)
 	return err
+}
+
+// CreateBranchFrom creates/switches to branch at repoDir (starting from
+// startPoint when non-empty).
+func (r *Runner) CreateBranchFrom(repoDir, branch, startPoint string) error {
+	args := []string{"checkout", "-B", branch}
+	if startPoint != "" {
+		args = append(args, startPoint)
+	}
+	_, err := r.run(context.Background(), repoDir, args...)
+	return err
+}
+
+// ResolveDefaultBase detects the repository's default base branch name
+// ("main", "master", etc.) without network calls, or "" if unknown.
+func (r *Runner) ResolveDefaultBase(dir string) string {
+	if out, err := r.run(context.Background(), dir, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil {
+		if base := strings.TrimPrefix(strings.TrimSpace(string(out)), "origin/"); base != "" {
+			return base
+		}
+	}
+	for _, cand := range []string{"main", "master"} {
+		for _, ref := range []string{"refs/remotes/origin/" + cand, "refs/heads/" + cand} {
+			if _, err := r.run(context.Background(), dir, "rev-parse", "--verify", "--quiet", ref); err == nil {
+				return cand
+			}
+		}
+	}
+	return ""
 }
 
 // HeadSHA returns the commit checked out in dir.
@@ -292,7 +350,13 @@ func (r *Runner) Push(dir, remote, refspec string) error {
 
 // Fetch fetches ref from remote in dir (issue #310).
 func (r *Runner) Fetch(dir, remote, ref string) error {
-	_, err := r.run(context.Background(), dir, "fetch", remote, ref)
+	timeout := r.FetchTimeout
+	if timeout <= 0 {
+		timeout = defaultFetchTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_, err := r.run(ctx, dir, "fetch", remote, ref)
 	return err
 }
 
@@ -351,6 +415,28 @@ func RepoSlug(remote string) string {
 		return u
 	}
 	return ""
+}
+
+func nonInteractiveEnv(base []string) []string {
+	env := make([]string, 0, len(base)+2)
+	hasSSH := false
+	for _, kv := range base {
+		switch {
+		case strings.HasPrefix(kv, "GIT_TERMINAL_PROMPT="):
+			continue
+		case strings.HasPrefix(kv, "GIT_SSH_COMMAND="):
+			if strings.TrimPrefix(kv, "GIT_SSH_COMMAND=") == "" {
+				continue
+			}
+			hasSSH = true
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "GIT_TERMINAL_PROMPT=0")
+	if !hasSSH {
+		env = append(env, "GIT_SSH_COMMAND="+defaultGitSSHCommand)
+	}
+	return env
 }
 
 func samePath(a, b string) bool {

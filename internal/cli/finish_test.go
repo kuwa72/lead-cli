@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -127,5 +130,106 @@ func TestFinish_GuardrailNeedsExplicitOverrideViaCLI(t *testing.T) {
 	}
 	if len(fake.MergeCalls) != 1 {
 		t.Errorf("merges = %v, want the override to merge", fake.MergeCalls)
+	}
+}
+
+type landRebaseGit struct {
+	*fakeGitRunner
+	rebased     []string
+	forcePushed []string
+	aborted     []string
+	rebaseErr   error
+}
+
+func (g *landRebaseGit) Fetch(dir, remote, ref string) error { return nil }
+func (g *landRebaseGit) Rebase(dir, onto string) error {
+	g.rebased = append(g.rebased, onto)
+	return g.rebaseErr
+}
+func (g *landRebaseGit) RebaseAbort(dir string) error {
+	g.aborted = append(g.aborted, dir)
+	return nil
+}
+func (g *landRebaseGit) PushForceWithLease(dir, remote, refspec string) error {
+	g.forcePushed = append(g.forcePushed, refspec)
+	return nil
+}
+
+func TestLand_ConflictingPRAutoRebasesBeforeWaitChecksAndReview(t *testing.T) {
+	wt := t.TempDir()
+	root := t.TempDir()
+	stateFile := filepath.Join(t.TempDir(), "wf.json")
+	t.Setenv("LEAD_TEST_SKIP_LAND_CI", "")
+
+	fake := seedFinishRecord(t, stateFile, func(w *state.Workflow) {
+		w.Worktree = wt
+		w.PullRequests = []state.PRRef{{Number: 7, Status: "open"}}
+	})
+	fake.PR = ports.PRInfo{Number: 7, State: "OPEN", Mergeable: "CONFLICTING"}
+	iss := fake.Issues[36]
+	iss.State = "CLOSED"
+	fake.Issues[36] = iss
+
+	logPath := filepath.Join(t.TempDir(), "land.log")
+	binDir := t.TempDir()
+	fakeLead := filepath.Join(binDir, "fake-lead")
+	if err := os.WriteFile(fakeLead, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+logPath+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LEAD_LAND_BIN", fakeLead)
+
+	rg := &landRebaseGit{fakeGitRunner: &fakeGitRunner{root: root, origin: "https://github.com/o/r.git"}}
+	out, err := executeWith(t, Deps{Gh: fake, Git: rg, StateFile: stateFile, WorkDir: root}, "land", "36", "--pr", "7")
+	if err != nil {
+		t.Fatalf("land failed: %v\n%s", err, out)
+	}
+	if len(rg.rebased) != 1 || len(rg.forcePushed) != 1 {
+		t.Errorf("expected pre-CI auto-rebase + force-push, got rebased=%v pushed=%v", rg.rebased, rg.forcePushed)
+	}
+	if fake.ChecksCalls == 0 {
+		t.Errorf("expected WaitChecks to run after clean rebase")
+	}
+}
+
+func TestLand_RealConflictStopsBeforeWaitChecks(t *testing.T) {
+	wt := t.TempDir()
+	root := t.TempDir()
+	stateFile := filepath.Join(t.TempDir(), "wf.json")
+	t.Setenv("LEAD_TEST_SKIP_LAND_CI", "")
+
+	fake := seedFinishRecord(t, stateFile, func(w *state.Workflow) {
+		w.Worktree = wt
+		w.PullRequests = []state.PRRef{{Number: 7, Status: "open"}}
+	})
+	fake.PR = ports.PRInfo{Number: 7, State: "OPEN", Mergeable: "CONFLICTING"}
+	// Ensure WaitChecks WOULD fail/hang on checks error if erroneously called before rebase.
+	fake.ChecksErr = errors.New("should not wait checks on conflicting PR")
+
+	rg := &landRebaseGit{
+		fakeGitRunner: &fakeGitRunner{root: root, origin: "https://github.com/o/r.git"},
+		rebaseErr:     errors.New("CONFLICT (content): Merge conflict in foo.go"),
+	}
+	_, err := executeWith(t, Deps{Gh: fake, Git: rg, StateFile: stateFile, WorkDir: root}, "land", "36", "--pr", "7")
+	if err == nil || !strings.Contains(err.Error(), "conflict") {
+		t.Fatalf("land on real conflict = %v, want conflict error", err)
+	}
+	if fake.ChecksCalls != 0 {
+		t.Errorf("ChecksCalls = %d, want 0 when PR is conflicting and rebase fails", fake.ChecksCalls)
+	}
+}
+
+func TestLandRunner_SurfacesConflictTailFromLog(t *testing.T) {
+	binDir := t.TempDir()
+	fakeLead := filepath.Join(binDir, "fake-lead")
+	script := "#!/bin/sh\necho 'Error: land: prepare: PR #11: merge conflict; resolve it first (checks will not run)' >&2\nexit 1\n"
+	if err := os.WriteFile(fakeLead, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LEAD_LAND_BIN", fakeLead)
+
+	runner := landRunner(t.TempDir(), filepath.Join(t.TempDir(), "logs"))
+	err := runner(context.Background(), 3, 11)
+	if !ports.IsMergeConflictError(err) {
+		t.Fatalf("landRunner error = %v, want ports.IsMergeConflictError == true", err)
 	}
 }

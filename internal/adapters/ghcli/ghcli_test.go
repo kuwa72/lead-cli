@@ -839,3 +839,21 @@ func TestRepoCreateLabel_PropagatesFailure(t *testing.T) {
 		t.Fatal("RepoCreateLabel on failing gh = nil, want error")
 	}
 }
+
+func TestPrChecks_NoChecksReportedReturnsEmptySlice(t *testing.T) {
+	testutil.InstallDummy(t, "gh", `echo "no checks reported on the 'issue/3-x' branch" >&2; exit 1`)
+	got, err := New().PrChecks(context.Background(), 11)
+	if err != nil {
+		t.Fatalf("PrChecks on 'no checks reported' = %v, want nil error", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("PrChecks = %+v, want empty slice", got)
+	}
+}
+
+func TestPrChecks_PropagatesRealError(t *testing.T) {
+	testutil.InstallDummy(t, "gh", `echo "gh: HTTP 502 Bad Gateway" >&2; exit 1`)
+	if _, err := New().PrChecks(context.Background(), 11); err == nil {
+		t.Fatal("PrChecks on network error = nil, want error")
+	}
+}

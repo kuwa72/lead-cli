@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -205,5 +206,73 @@ func TestResume_ReusesWorktreeAndTransitionsStatus(t *testing.T) {
 	saved, ok, _ := store.Get(60, "")
 	if !ok || saved.Status != state.StatusInProgress || saved.Attempts != 0 {
 		t.Errorf("store after resume = %+v, want in_progress and 0 attempts", saved)
+	}
+}
+
+type baseBranchMockGit struct {
+	*mockGitRunner
+	defaultBase string
+	fetchErr    error
+	fetched     []string
+	startPoints []string
+}
+
+func (m *baseBranchMockGit) Fetch(dir, remote, ref string) error {
+	m.fetched = append(m.fetched, remote+"/"+ref)
+	return m.fetchErr
+}
+
+func (m *baseBranchMockGit) ResolveDefaultBase(dir string) string {
+	return m.defaultBase
+}
+
+func (m *baseBranchMockGit) CreateBranchFrom(dir, branch, startPoint string) error {
+	m.startPoints = append(m.startPoints, "branch:"+startPoint)
+	return m.CreateBranch(dir, branch)
+}
+
+func (m *baseBranchMockGit) WorktreeAddFrom(repoDir, path, branch, startPoint string) error {
+	m.startPoints = append(m.startPoints, "wt:"+startPoint)
+	return m.WorktreeAdd(repoDir, path, branch)
+}
+
+func TestStart_FetchesAndBranchesFromOriginBaseWhenAvailable(t *testing.T) {
+	base := newMockGit(t)
+	g := &baseBranchMockGit{mockGitRunner: base, defaultBase: "main"}
+	store := &state.Store{Path: filepath.Join(t.TempDir(), "workflows.json")}
+
+	res, err := Start(context.Background(), g, store, StartOptions{
+		Issue:    ports.Issue{Number: 71, Title: "fresh branch"},
+		WorkDir:  g.root,
+		Worktree: "auto",
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if res.Branch != "issue/71-fresh-branch" {
+		t.Errorf("Branch = %q, want issue/71-fresh-branch", res.Branch)
+	}
+	if len(g.fetched) != 1 || g.fetched[0] != "origin/main" {
+		t.Errorf("fetched = %v, want [origin/main]", g.fetched)
+	}
+	if len(g.startPoints) != 1 || g.startPoints[0] != "wt:origin/main" {
+		t.Errorf("startPoints = %v, want [wt:origin/main]", g.startPoints)
+	}
+}
+
+func TestStart_FallsBackToHeadWhenFetchFails(t *testing.T) {
+	base := newMockGit(t)
+	g := &baseBranchMockGit{mockGitRunner: base, defaultBase: "main", fetchErr: errors.New("offline")}
+	store := &state.Store{Path: filepath.Join(t.TempDir(), "workflows.json")}
+
+	_, err := Start(context.Background(), g, store, StartOptions{
+		Issue:   ports.Issue{Number: 72, Title: "offline branch"},
+		WorkDir: g.root,
+	})
+	if err != nil {
+		t.Fatalf("Start offline: %v", err)
+	}
+	if len(g.startPoints) != 1 || g.startPoints[0] != "branch:" {
+		t.Errorf("startPoints = %v, want fallback empty startPoint [branch:]", g.startPoints)
 	}
 }

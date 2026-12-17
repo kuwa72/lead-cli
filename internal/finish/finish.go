@@ -27,6 +27,71 @@ type RebaseGit interface {
 	PushForceWithLease(dir, remote, refspec string) error
 }
 
+// ErrMergeConflict indicates a PR cannot be cleanly merged (either GitHub
+// reported CONFLICTING or a clean auto-rebase aborted on text conflicts).
+var ErrMergeConflict = ports.ErrMergeConflict
+
+const (
+	mergeablePollLimit    = 6
+	mergeablePollInterval = 2 * time.Second
+)
+
+// PrepareLandingPR checks whether pr is cleanly mergeable before CI waiting or
+// review begins. If GitHub is still computing mergeability ("UNKNOWN"), it
+// polls briefly; if "CONFLICTING", it attempts a clean auto-rebase onto the
+// base branch and returns rebased=true on success or ErrMergeConflict on failure.
+func PrepareLandingPR(ctx context.Context, gh ports.GhClient, store *state.Store, issue, pr int, opts Options) (bool, error) {
+	info, err := gh.PrInfo(ctx, pr)
+	if err != nil {
+		return false, err
+	}
+	for i := 1; i < mergeablePollLimit && (info.Mergeable == "" || info.Mergeable == "UNKNOWN"); i++ {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		opts.sleep(mergeablePollInterval)
+		next, perr := gh.PrInfo(ctx, pr)
+		if perr != nil {
+			break
+		}
+		info = next
+	}
+	if info.Mergeable != "CONFLICTING" {
+		return false, nil
+	}
+	var w state.Workflow
+	if store != nil {
+		if got, ok, gerr := store.Get(issue, opts.Part); gerr == nil && ok {
+			w = got
+		}
+	}
+	if w.Branch == "" {
+		if br, berr := gh.PrHeadBranch(ctx, pr); berr == nil {
+			w.Branch = br
+		}
+	}
+	if err := resolveConflictingPR(ctx, gh, w, pr, opts.Git); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func resolveConflictingPR(ctx context.Context, gh ports.GhClient, w state.Workflow, pr int, gitRunner PostMergeGit) error {
+	if err := tryAutoRebase(ctx, gh, w, gitRunner); err != nil {
+		return fmt.Errorf("PR #%d: %w; resolve it first (checks will not run): %v", pr, ErrMergeConflict, err)
+	}
+	return nil
+}
+
+func prIsConflicting(ctx context.Context, gh ports.GhClient, pr int) bool {
+	info, err := gh.PrInfo(ctx, pr)
+	return err == nil && info.Mergeable == "CONFLICTING"
+}
+
+func isMergeConflictErr(err error) bool {
+	return ports.IsMergeConflictError(err)
+}
+
 // Defaults mirror bin/ci-wait (1800s cap, 10s poll).
 const (
 	DefaultTimeout      = 30 * time.Minute
@@ -191,8 +256,13 @@ func WaitChecksInDir(ctx context.Context, gh ports.GhClient, pr int, workDir str
 		if len(checks) > 0 && len(pending) == 0 {
 			return nil
 		}
-		if len(checks) == 0 && strings.TrimSpace(workDir) != "" && !HasCIWorkflows(workDir) && !prAddsCIWorkflow(ctx, gh, pr) {
-			return nil
+		if len(checks) == 0 {
+			if strings.TrimSpace(workDir) != "" && !HasCIWorkflows(workDir) && !prAddsCIWorkflow(ctx, gh, pr) {
+				return nil
+			}
+			if prIsConflicting(ctx, gh, pr) {
+				return fmt.Errorf("PR #%d: %w; checks will not run while conflicting", pr, ErrMergeConflict)
+			}
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("PR #%d: timeout waiting for checks (%s)", pr, timeout)
@@ -314,8 +384,8 @@ func Run(ctx context.Context, gh ports.GhClient, store *state.Store, issue int, 
 	}
 	rebased := false
 	if info.Mergeable == "CONFLICTING" {
-		if err := tryAutoRebase(ctx, gh, w, opts.Git); err != nil {
-			return Result{}, fmt.Errorf("PR #%d: merge conflict; resolve it first (checks will not run)", prNumber)
+		if err := resolveConflictingPR(ctx, gh, w, prNumber, opts.Git); err != nil {
+			return Result{}, err
 		}
 		rebased = true
 	}
@@ -422,7 +492,28 @@ func Run(ctx context.Context, gh ports.GhClient, store *state.Store, issue int, 
 			Message: fmt.Sprintf("CI passed for PR #%d, but the issue has a `## シナリオ` and no stored scenario; run `lead scenario add %d` first (or `lead ready %d` for a valid body).", prNumber, issue, issue)})
 	}
 	if err := gh.PrMerge(ctx, prNumber, head); err != nil {
-		return Result{ChecksPassed: true}, fmt.Errorf("PR #%d: merge: %w", prNumber, err)
+		if (isMergeConflictErr(err) || prIsConflicting(ctx, gh, prNumber)) && opts.Git != nil && !rebased {
+			if rerr := resolveConflictingPR(ctx, gh, w, prNumber, opts.Git); rerr != nil {
+				return Result{ChecksPassed: true}, rerr
+			}
+			if cerr := WaitChecksInDir(ctx, gh, prNumber, opts.WorkDir, opts.timeout(), opts.pollInterval(), opts.sleep); cerr != nil {
+				return Result{}, cerr
+			}
+			if newHead, herr := gh.PrHeadSHA(ctx, prNumber); herr == nil && newHead != "" {
+				head = newHead
+			}
+			if merr := gh.PrMerge(ctx, prNumber, head); merr != nil {
+				if isMergeConflictErr(merr) || prIsConflicting(ctx, gh, prNumber) {
+					return Result{ChecksPassed: true}, fmt.Errorf("PR #%d: %w; resolve it first: %v", prNumber, ErrMergeConflict, merr)
+				}
+				return Result{ChecksPassed: true}, fmt.Errorf("PR #%d: merge: %w", prNumber, merr)
+			}
+		} else {
+			if isMergeConflictErr(err) || prIsConflicting(ctx, gh, prNumber) {
+				return Result{ChecksPassed: true}, fmt.Errorf("PR #%d: %w; resolve it first: %v", prNumber, ErrMergeConflict, err)
+			}
+			return Result{ChecksPassed: true}, fmt.Errorf("PR #%d: merge: %w", prNumber, err)
+		}
 	}
 	pmNote := ""
 	if opts.PostMerge != nil {

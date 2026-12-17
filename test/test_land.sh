@@ -89,4 +89,29 @@ case "$(cat "$LAND_LOG")" in
   *) fail "open-after-finish did not run finish: $(cat "$LAND_LOG")" ;;
 esac
 
+# --- 5. concurrent `lead land` runs serialize cleanly per repo --------------
+SERIAL_LOG="$tmp/serial.log"
+: > "$SERIAL_LOG"
+cat > "$tmp/bin/slow-fake-lead" <<EOF
+#!/bin/sh
+if [ "\$1" = "review" ]; then
+  printf 'start:%s\n' "\$2" >> "$SERIAL_LOG"
+  sleep 1
+  printf 'end:%s\n' "\$2" >> "$SERIAL_LOG"
+fi
+exit 0
+EOF
+chmod +x "$tmp/bin/slow-fake-lead"
+LEAD_LAND_BIN="$tmp/bin/slow-fake-lead" "$tmp/lead" land 42 --pr 7 >/dev/null 2>&1 &
+p1=$!
+LEAD_LAND_BIN="$tmp/bin/slow-fake-lead" "$tmp/lead" land 43 --pr 8 >/dev/null 2>&1 &
+p2=$!
+wait "$p1" || fail "concurrent land 42 failed"
+wait "$p2" || fail "concurrent land 43 failed"
+serial_seq="$(tr '\n' ' ' < "$SERIAL_LOG")"
+case "$serial_seq" in
+  "start:7 end:7 start:8 end:8 "|"start:8 end:8 start:7 end:7 ") ;;
+  *) fail "concurrent lead land calls overlapped instead of serializing: $serial_seq" ;;
+esac
+
 echo "land behavioral checks passed"

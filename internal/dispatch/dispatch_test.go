@@ -1562,5 +1562,130 @@ func TestOnce_QuotaErrorFailsOverToFallbackAgentWithoutBurningAttempts(t *testin
 	}
 }
 
+func TestOnce_LandConflictSpawnsConflictResolutionWithoutBurningAttempts(t *testing.T) {
+	d, gh, _, l := newFixture(t, 7)
+	d.Opts.MaxAttempts = 1
+	d.Opts.MaxConflictAttempts = 2
+	gh.PRByBranch = map[string]int{"issue/7-dispatch-me": 9}
+
+	// Simulate an issue that had already reached attempt 0/1: on land conflict it
+	// must NOT burn MaxAttempts and instead schedule a dedicated rebase turn.
+	landCalls := 0
+	d.Land = func(_ context.Context, issue, pr int) error {
+		landCalls++
+		if landCalls == 1 {
+			return errors.New("PR #9: merge conflict; resolve it first (checks will not run)")
+		}
+		iss := gh.Issues[issue]
+		iss.State = "CLOSED"
+		gh.Issues[issue] = iss
+		return nil
+	}
+
+	rep1, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #1: %v", err)
+	}
+	if len(rep1.Results) != 1 || rep1.Results[0].Outcome != OutcomeRetry {
+		t.Fatalf("Once #1 results = %+v, want OutcomeRetry on conflict", rep1.Results)
+	}
+	w, ok, err := d.Store.Get(7, "")
+	if err != nil || !ok {
+		t.Fatalf("Store.Get(7): %v, %v", ok, err)
+	}
+	if w.Attempts != 0 {
+		t.Errorf("Attempts = %d, want 0 (conflict recovery uses separate budget)", w.Attempts)
+	}
+	if w.ConflictAttempts != 1 || !w.ConflictPending {
+		t.Errorf("ConflictAttempts=%d ConflictPending=%v, want 1 / true", w.ConflictAttempts, w.ConflictPending)
+	}
+
+	rep2, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #2: %v", err)
+	}
+	if len(rep2.Results) != 1 || rep2.Results[0].Outcome != OutcomeCompleted {
+		t.Fatalf("Once #2 results = %+v, want OutcomeCompleted after conflict resolution", rep2.Results)
+	}
+	if len(l.Calls) != 2 {
+		t.Fatalf("launch calls = %d, want 2", len(l.Calls))
+	}
+	conflictPrompt := strings.Join(l.Calls[1].Argv, " ")
+	for _, want := range []string{"git fetch", "git rebase", "force-with-lease", "PR #9"} {
+		if !strings.Contains(conflictPrompt, want) {
+			t.Errorf("conflict resolution prompt missing %q:\n%s", want, conflictPrompt)
+		}
+	}
+	wAfter, _, _ := d.Store.Get(7, "")
+	if wAfter.ConflictPending {
+		t.Errorf("ConflictPending remained true after recovery")
+	}
+}
+
+func TestOnce_LandConflictBlocksWhenConflictAttemptsExhausted(t *testing.T) {
+	d, gh, _, _ := newFixture(t, 7)
+	d.Opts.MaxConflictAttempts = 2
+	gh.PRByBranch = map[string]int{"issue/7-dispatch-me": 9}
+	d.Land = func(_ context.Context, issue, pr int) error {
+		return errors.New("PR #9: merge conflict; resolve it first (checks will not run)")
+	}
+
+	for i := 1; i <= 2; i++ {
+		rep, err := d.Once(context.Background())
+		if err != nil {
+			t.Fatalf("Once #%d: %v", i, err)
+		}
+		if rep.Results[0].Outcome != OutcomeRetry {
+			t.Fatalf("Once #%d outcome = %v, want OutcomeRetry", i, rep.Results[0].Outcome)
+		}
+	}
+	rep3, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #3: %v", err)
+	}
+	if rep3.Results[0].Outcome != OutcomeBlocked {
+		t.Fatalf("Once #3 outcome = %v, want OutcomeBlocked after conflict attempts exhausted", rep3.Results[0].Outcome)
+	}
+}
+
+func TestOnce_ReReadiedBlockedIssueResetsAndDispatches(t *testing.T) {
+	d, gh, _, l := newFixture(t, 7)
+	// Seed a previously blocked workflow (like smap #3 after max attempts).
+	if err := d.Store.Upsert(state.Workflow{
+		Issue:            7,
+		Repository:       "github.com/o/r",
+		Branch:           "issue/7-dispatch-me",
+		Status:           state.StatusBlocked,
+		Attempts:         3,
+		ConflictAttempts: 2,
+		ConflictPending:  true,
+		LastError:        "land failed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Human removed `blocked` and re-added `ready` on GitHub.
+	iss := gh.Issues[7]
+	iss.Labels = []string{"ready", "risk:b"}
+	gh.Issues[7] = iss
+
+	l.OnWait = func(c launchCall) error {
+		closed := gh.Issues[7]
+		closed.State = "CLOSED"
+		gh.Issues[7] = closed
+		return nil
+	}
+
+	rep, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once: %v", err)
+	}
+	if len(rep.Results) != 1 || rep.Results[0].Outcome != OutcomeCompleted {
+		t.Fatalf("results = %+v, want OutcomeCompleted when human re-readied blocked issue", rep.Results)
+	}
+	if len(l.Calls) != 1 {
+		t.Errorf("launch calls = %d, want 1", len(l.Calls))
+	}
+}
+
 
 
