@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/scenario"
@@ -996,5 +997,158 @@ func TestAnalyzeDiff_ShellSkipNowAndPackageLock(t *testing.T) {
 	}
 	if !a.Truncated || len(a.TruncatedFiles) != 1 || a.TruncatedFiles[0].Path != "package-lock.json" {
 		t.Errorf("TruncatedFiles = %+v, want package-lock.json omitted", a.TruncatedFiles)
+	}
+}
+
+func TestAnalyzeDiff_AssertionDeletionTampering(t *testing.T) {
+	cases := []struct {
+		name string
+		diff string
+	}{
+		{
+			name: "go t.Fatal removed with zero additions",
+			diff: strings.Join([]string{
+				"diff --git a/pkg/app_test.go b/pkg/app_test.go",
+				"--- a/pkg/app_test.go",
+				"+++ b/pkg/app_test.go",
+				"@@ -1,4 +1,2 @@",
+				" func TestX(t *testing.T) {",
+				"-	t.Fatalf(\"unexpected: %v\", err)",
+				" }",
+			}, "\n") + "\n",
+		},
+		{
+			name: "spec.ts expect removed with zero additions",
+			diff: strings.Join([]string{
+				"diff --git a/ui/app.spec.ts b/ui/app.spec.ts",
+				"--- a/ui/app.spec.ts",
+				"+++ b/ui/app.spec.ts",
+				"@@ -1,3 +1,2 @@",
+				" it('works', () => {",
+				"-  expect(result).toBe(true);",
+				" });",
+			}, "\n") + "\n",
+		},
+		{
+			name: "python assert removed with zero additions",
+			diff: strings.Join([]string{
+				"diff --git a/py/test_mod.py b/py/test_mod.py",
+				"--- a/py/test_mod.py",
+				"+++ b/py/test_mod.py",
+				"@@ -1,3 +1,2 @@",
+				" def test_ok():",
+				"-    assert res == 200",
+				"+    pass",
+			}, "\n") + "\n",
+		},
+		{
+			name: "net reduction in assertions (2 removed, 1 added)",
+			diff: strings.Join([]string{
+				"diff --git a/pkg/net_test.go b/pkg/net_test.go",
+				"--- a/pkg/net_test.go",
+				"+++ b/pkg/net_test.go",
+				"@@ -1,5 +1,4 @@",
+				" func TestNet(t *testing.T) {",
+				"-	require.NoError(t, err)",
+				"-	t.Error(\"must fail\")",
+				"+	require.Equal(t, 1, 1)",
+				" }",
+			}, "\n") + "\n",
+		},
+		{
+			name: "commented out assertion counts as removed",
+			diff: strings.Join([]string{
+				"diff --git a/pkg/cmt_test.go b/pkg/cmt_test.go",
+				"--- a/pkg/cmt_test.go",
+				"+++ b/pkg/cmt_test.go",
+				"@@ -1,3 +1,3 @@",
+				" func TestCmt(t *testing.T) {",
+				"-	t.Fatal(\"boom\")",
+				"+	// t.Fatal(\"boom\")",
+				" }",
+			}, "\n") + "\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := AnalyzeDiff(tc.diff, 0)
+			if len(a.TamperingSignals) == 0 {
+				t.Fatalf("TamperingSignals empty for %q, want assertion-removal signal", tc.name)
+			}
+		})
+	}
+}
+
+func TestAnalyzeDiff_AssertionRefactorDoesNotFalsePositive(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git a/pkg/refactor_test.go b/pkg/refactor_test.go",
+		"--- a/pkg/refactor_test.go",
+		"+++ b/pkg/refactor_test.go",
+		"@@ -1,5 +1,6 @@",
+		" func TestRefactor(t *testing.T) {",
+		"-	t.Error(\"old 1\")",
+		"-	t.Fatal(\"old 2\")",
+		"+	require.NoError(t, err)",
+		"+	t.Errorf(\"new 2: %v\", err)",
+		"+	assert.Equal(t, 1, got)",
+		" }",
+		"diff --git a/ui/app.test.ts b/ui/app.test.ts",
+		"--- a/ui/app.test.ts",
+		"+++ b/ui/app.test.ts",
+		"@@ -1,3 +1,3 @@",
+		"-  expect(a).toBe(1);",
+		"+  expect(a).toEqual(1);",
+	}, "\n") + "\n"
+
+	a := AnalyzeDiff(diff, 0)
+	if len(a.TamperingSignals) != 0 {
+		t.Fatalf("unexpected TamperingSignals on assertion refactor: %v", a.TamperingSignals)
+	}
+}
+
+func TestLatestMarkerCommentFor_AndHasBlockers(t *testing.T) {
+	comments := []ports.Comment{
+		{Author: "octocat", Body: "<!-- lead-review sha=" + testSHA + " verdict=needs-work scenarios=0/0 -->\nBLOCKERS: 1 | ADVISORIES: 0\n\n### BLOCKERS\n- sql injection"},
+		{Author: "reviewer", Body: "looks good"},
+	}
+	m, c, ok := LatestMarkerCommentFor(comments, "octocat")
+	if !ok || m.Verdict != VerdictNeedsWork || m.Scenarios != "0/0" {
+		t.Fatalf("LatestMarkerCommentFor = %+v, %v", m, ok)
+	}
+	if !HasBlockers(c.Body) {
+		t.Errorf("HasBlockers = false, want true for %q", c.Body)
+	}
+	if HasBlockers("BLOCKERS: 0 | ADVISORIES: 1\n\n### BLOCKERS\n- none\n\n### ADVISORIES\n- nit\n") {
+		t.Errorf("HasBlockers = true for zero blockers")
+	}
+	if !HasBlockers("BLOCKERS: 2 | ADVISORIES: 0\n") {
+		t.Errorf("HasBlockers = false for BLOCKERS: 2 summary")
+	}
+}
+
+func TestReview_PassesScenarioTimeoutToRunner(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := scenario.Save(scenario.Path(stateDir, "o/r", 246), "## Steps\n1. hangs\n"); err != nil {
+		t.Fatal(err)
+	}
+	gh := reviewGh()
+	r := newRunner(t, gh, &scenarioAgent{
+		review: []byte("VERDICT: pass"),
+		runner: "#!/bin/sh\nsleep 30\n",
+	})
+	r.Opts.StateDir = stateDir
+	r.Opts.ScenarioTimeout = 100 * time.Millisecond
+
+	start := time.Now()
+	res, err := r.Review(context.Background())
+	if err == nil {
+		t.Fatal("Review succeeded despite scenario timeout")
+	}
+	if !res.ScenarioError {
+		t.Fatalf("Result = %+v, want ScenarioError", res)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("timeout took %s, want bounded wait", elapsed)
 	}
 }

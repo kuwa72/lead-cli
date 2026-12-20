@@ -113,6 +113,14 @@ type Options struct {
 	// protected-file guardrail (issue #230). Merge alone does not: the
 	// headless completion definition merges with --merge.
 	OverrideGuardrail bool
+	// HighRiskPaths adds patterns on top of DefaultHighRiskPaths that
+	// downgrade auto-merge to a human pause (issue #347).
+	HighRiskPaths []string
+	// MaxAutoMergeFiles and MaxAutoMergeLines cap auto-merge blast radius
+	// (issue #347). Zero falls back to DefaultMaxAutoMergeFiles /
+	// DefaultMaxAutoMergeLines.
+	MaxAutoMergeFiles int
+	MaxAutoMergeLines int
 	Timeout           time.Duration
 	PollInterval      time.Duration
 	// LedgerPath receives one line per merge attempt (issue #274). Empty
@@ -166,6 +174,20 @@ func (o *Options) sleep(d time.Duration) {
 		return
 	}
 	time.Sleep(d)
+}
+
+func (o *Options) maxAutoMergeFiles() int {
+	if o.MaxAutoMergeFiles > 0 {
+		return o.MaxAutoMergeFiles
+	}
+	return DefaultMaxAutoMergeFiles
+}
+
+func (o *Options) maxAutoMergeLines() int {
+	if o.MaxAutoMergeLines > 0 {
+		return o.MaxAutoMergeLines
+	}
+	return DefaultMaxAutoMergeLines
 }
 
 // HasCIWorkflows reports whether dir contains any GitHub Actions workflow
@@ -399,10 +421,11 @@ func Run(ctx context.Context, gh ports.GhClient, store *state.Store, issue int, 
 	// Guardrail (RFC inbox §7): a PR touching protected convention files
 	// never auto-merges. Kept after the CI wait so the pause never claims a
 	// pass that did not happen; --override-guardrail is the only way past it.
-	guarded, err := guardrail(ctx, gh, prNumber)
+	files, err := gh.PrFiles(ctx, prNumber)
 	if err != nil {
-		return Result{}, err
+		return Result{}, fmt.Errorf("PR #%d: list files (guardrail): %w", prNumber, err)
 	}
+	guarded := GuardedFiles(files)
 
 	if err := WaitChecksInDir(ctx, gh, prNumber, opts.WorkDir, opts.timeout(), opts.pollInterval(), opts.sleep); err != nil {
 		return Result{}, err
@@ -437,6 +460,11 @@ func Run(ctx context.Context, gh ports.GhClient, store *state.Store, issue int, 
 			Message: fmt.Sprintf("CI passed for PR #%d, but it touches protected files (%s). A human must run `lead finish %d --merge --override-guardrail` to merge.",
 				prNumber, strings.Join(guarded, ", "), issue)})
 	}
+	if policy == PolicyAuto && !opts.OverrideGuardrail {
+		if pRes, paused := riskTieredPause(ctx, gh, issue, prNumber, files, opts); paused {
+			return pause(ctx, gh, issue, pRes)
+		}
+	}
 
 	head, err := gh.PrHeadSHA(ctx, prNumber)
 	if err != nil {
@@ -468,7 +496,7 @@ func Run(ctx context.Context, gh ports.GhClient, store *state.Store, issue int, 
 		return Result{ChecksPassed: true}, fmt.Errorf("PR #%d: comments (scenario gate): %w", prNumber, err)
 	}
 	login, _ := gh.ApiUser(ctx)
-	marker, found := review.LatestMarkerFor(comments, login)
+	marker, markerComment, found := review.LatestMarkerCommentFor(comments, login)
 	switch {
 	case found && marker.Scenarios == "error":
 		return pause(ctx, gh, issue, Result{ChecksPassed: true,
@@ -501,6 +529,14 @@ func Run(ctx context.Context, gh ports.GhClient, store *state.Store, issue int, 
 	case bodyHasScenario:
 		return pause(ctx, gh, issue, Result{ChecksPassed: true,
 			Message: fmt.Sprintf("CI passed for PR #%d, but the issue has a `## シナリオ` and no stored scenario; run `lead scenario add %d` first (or `lead ready %d` for a valid body).", prNumber, issue, issue)})
+	}
+	if !opts.OverrideGuardrail && found &&
+		(marker.Scenarios == "" || marker.Scenarios == "0/0") &&
+		marker.Verdict == review.VerdictNeedsWork &&
+		review.HasBlockers(markerComment.Body) {
+		return pause(ctx, gh, issue, Result{ChecksPassed: true,
+			Message: fmt.Sprintf("CI passed for PR #%d, but the latest review is needs-work with unresolved blockers; fix them and re-run `lead review %d` (or run `lead finish %d --merge --override-guardrail`).",
+				prNumber, prNumber, issue)})
 	}
 	if err := gh.PrMerge(ctx, prNumber, head); err != nil {
 		if (isMergeConflictErr(err) || prIsConflicting(ctx, gh, prNumber)) && opts.Git != nil && !rebased {
@@ -590,21 +626,56 @@ func pause(ctx context.Context, gh ports.GhClient, issue int, res Result) (Resul
 	return res, nil
 }
 
+// riskTieredPause applies deterministic anti-tampering, high-risk path, and
+// blast-radius gates before unattended auto-merge (issue #347).
+func riskTieredPause(ctx context.Context, gh ports.GhClient, issue, pr int, files []string, opts Options) (Result, bool) {
+	if hr := HighRiskFiles(files, opts.HighRiskPaths); len(hr) > 0 {
+		return Result{ChecksPassed: true,
+			Message: fmt.Sprintf("CI passed for PR #%d, but it touches high-risk paths (%s) and requires human confirmation. Run `lead finish %d --merge --override-guardrail` to merge.",
+				pr, strings.Join(hr, ", "), issue)}, true
+	}
+
+	maxFiles := opts.maxAutoMergeFiles()
+	maxLines := opts.maxAutoMergeLines()
+	diff, diffErr := gh.PrDiff(ctx, pr)
+	if diffErr == nil && strings.TrimSpace(diff) != "" {
+		analysis := review.AnalyzeDiff(diff, 0)
+		if len(analysis.TamperingSignals) > 0 {
+			return Result{ChecksPassed: true,
+				Message: fmt.Sprintf("CI passed for PR #%d, but test-tampering signals were detected (%s). A human must run `lead finish %d --merge --override-guardrail` to merge.",
+					pr, strings.Join(analysis.TamperingSignals, "; "), issue)}, true
+		}
+		if len(files) == 0 {
+			if hr := HighRiskFiles(analysis.Files, opts.HighRiskPaths); len(hr) > 0 {
+				return Result{ChecksPassed: true,
+					Message: fmt.Sprintf("CI passed for PR #%d, but it touches high-risk paths (%s) and requires human confirmation. Run `lead finish %d --merge --override-guardrail` to merge.",
+						pr, strings.Join(hr, ", "), issue)}, true
+			}
+		}
+		filesChanged := analysis.FilesChanged
+		if len(files) > filesChanged {
+			filesChanged = len(files)
+		}
+		totalLines := analysis.AddedLines + analysis.RemovedLines
+		if filesChanged > maxFiles || totalLines > maxLines {
+			return Result{ChecksPassed: true,
+				Message: fmt.Sprintf("CI passed for PR #%d, but the change exceeds the auto-merge blast radius (%d files, %d lines; limits: %d files, %d lines). A human must run `lead finish %d --merge --override-guardrail` to merge.",
+					pr, filesChanged, totalLines, maxFiles, maxLines, issue)}, true
+		}
+	} else if len(files) > maxFiles {
+		return Result{ChecksPassed: true,
+			Message: fmt.Sprintf("CI passed for PR #%d, but the change exceeds the auto-merge blast radius (%d files; limit: %d files). A human must run `lead finish %d --merge --override-guardrail` to merge.",
+				pr, len(files), maxFiles, issue)}, true
+	}
+	return Result{}, false
+}
+
 // shortSHA abbreviates a commit SHA for pause messages (7 chars).
 func shortSHA(sha string) string {
 	if len(sha) > 7 {
 		return sha[:7]
 	}
 	return sha
-}
-
-// guardrail lists the PR's protected files (see ProtectedPaths).
-func guardrail(ctx context.Context, gh ports.GhClient, pr int) ([]string, error) {
-	files, err := gh.PrFiles(ctx, pr)
-	if err != nil {
-		return nil, fmt.Errorf("PR #%d: list files (guardrail): %w", pr, err)
-	}
-	return GuardedFiles(files), nil
 }
 
 // tryAutoRebase fetches origin/<base>, rebases w.Worktree onto it, and

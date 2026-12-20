@@ -484,3 +484,233 @@ func TestRunAllowsCleanGitWorktreeAndIgnoresLeadScenarioDir(t *testing.T) {
 		t.Fatalf("Score = %q, want 1/1", res.Score())
 	}
 }
+
+func TestRun_ExecTimeoutFromEnvAndOptionOverride(t *testing.T) {
+	t.Run("env LEAD_SCENARIO_TIMEOUT applies when option is zero", func(t *testing.T) {
+		t.Setenv("LEAD_SCENARIO_TIMEOUT", "120ms")
+		scenarioPath := filepath.Join(t.TempDir(), "42.md")
+		if err := Save(scenarioPath, "## Steps\n1. hangs\n"); err != nil {
+			t.Fatal(err)
+		}
+		r := &Runner{
+			Agent: &fakeAgent{writeRun: "#!/bin/sh\nsleep 30\n"},
+			Opts: Options{
+				Issue:           42,
+				ScenarioPath:    scenarioPath,
+				WorkDir:         t.TempDir(),
+				Agent:           "agy",
+				LogDir:          t.TempDir(),
+				MaxInfraRetries: -1,
+			},
+		}
+		start := time.Now()
+		_, err := r.Run(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("Run error = %v, want timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("timeout took %s, want env timeout", elapsed)
+		}
+	})
+
+	t.Run("explicit ExecTimeout overrides env var", func(t *testing.T) {
+		t.Setenv("LEAD_SCENARIO_TIMEOUT", "10m")
+		scenarioPath := filepath.Join(t.TempDir(), "42.md")
+		if err := Save(scenarioPath, "## Steps\n1. hangs\n"); err != nil {
+			t.Fatal(err)
+		}
+		r := &Runner{
+			Agent: &fakeAgent{writeRun: "#!/bin/sh\nsleep 30\n"},
+			Opts: Options{
+				Issue:           42,
+				ScenarioPath:    scenarioPath,
+				WorkDir:         t.TempDir(),
+				Agent:           "agy",
+				LogDir:          t.TempDir(),
+				ExecTimeout:     100 * time.Millisecond,
+				MaxInfraRetries: -1,
+			},
+		}
+		start := time.Now()
+		_, err := r.Run(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("Run error = %v, want timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("timeout took %s, want option override timeout", elapsed)
+		}
+	})
+}
+
+func TestRun_InfraFailureRetriesOnceAndRecordsFlaky(t *testing.T) {
+	worktree := t.TempDir()
+	initGitWorktree(t, worktree)
+
+	scenarioPath := filepath.Join(t.TempDir(), "42.md")
+	if err := Save(scenarioPath, "## Steps\n1. flaky infra\n"); err != nil {
+		t.Fatal(err)
+	}
+	counterFile := filepath.Join(t.TempDir(), "attempts")
+	script := "#!/bin/sh\n" +
+		"n=0\n" +
+		"[ -f '" + counterFile + "' ] && n=$(cat '" + counterFile + "')\n" +
+		"n=$((n + 1))\n" +
+		"echo \"$n\" > '" + counterFile + "'\n" +
+		"if [ \"$n\" -eq 1 ]; then\n" +
+		"  echo 'transient startup error' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"echo 'SCENARIO 1: pass'\n"
+
+	agent := &fakeAgent{writeRun: script}
+	r := &Runner{Agent: agent, Opts: Options{
+		Issue:        42,
+		ScenarioPath: scenarioPath,
+		WorkDir:      worktree,
+		Agent:        "agy",
+		LogDir:       t.TempDir(),
+	}}
+	res, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v, want recovery on retry", err)
+	}
+	if res.Score() != "1/1" {
+		t.Errorf("Score = %q, want 1/1", res.Score())
+	}
+	if res.FlakyRetries != 1 {
+		t.Errorf("FlakyRetries = %d, want 1", res.FlakyRetries)
+	}
+	if agent.calls != 1 {
+		t.Errorf("agent calls = %d, want 1 (should only re-run run.sh)", agent.calls)
+	}
+}
+
+func TestRun_TimeoutRetriesOnceAndSucceeds(t *testing.T) {
+	scenarioPath := filepath.Join(t.TempDir(), "42.md")
+	if err := Save(scenarioPath, "## Steps\n1. flaky timeout\n"); err != nil {
+		t.Fatal(err)
+	}
+	counterFile := filepath.Join(t.TempDir(), "attempts")
+	script := "#!/bin/sh\n" +
+		"n=0\n" +
+		"[ -f '" + counterFile + "' ] && n=$(cat '" + counterFile + "')\n" +
+		"n=$((n + 1))\n" +
+		"echo \"$n\" > '" + counterFile + "'\n" +
+		"if [ \"$n\" -eq 1 ]; then\n" +
+		"  sleep 5\n" +
+		"fi\n" +
+		"echo 'SCENARIO 1: pass'\n"
+
+	r := &Runner{
+		Agent: &fakeAgent{writeRun: script},
+		Opts: Options{
+			Issue:        42,
+			ScenarioPath: scenarioPath,
+			WorkDir:      t.TempDir(),
+			Agent:        "agy",
+			LogDir:       t.TempDir(),
+			ExecTimeout:  120 * time.Millisecond,
+		},
+	}
+	res, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v, want recovery on timeout retry", err)
+	}
+	if res.Score() != "1/1" || res.FlakyRetries != 1 {
+		t.Fatalf("Result = %+v, want 1/1 with FlakyRetries=1", res)
+	}
+}
+
+func TestRun_AssertionFailureAndPollutionDoNotRetry(t *testing.T) {
+	t.Run("assertion failure with SCENARIO fail does not retry", func(t *testing.T) {
+		scenarioPath := filepath.Join(t.TempDir(), "42.md")
+		if err := Save(scenarioPath, "## Steps\n1. fails normally\n"); err != nil {
+			t.Fatal(err)
+		}
+		counterFile := filepath.Join(t.TempDir(), "attempts")
+		script := "#!/bin/sh\n" +
+			"n=0\n" +
+			"[ -f '" + counterFile + "' ] && n=$(cat '" + counterFile + "')\n" +
+			"echo $((n + 1)) > '" + counterFile + "'\n" +
+			"echo 'SCENARIO 1: fail'\n" +
+			"exit 1\n"
+		r := &Runner{
+			Agent: &fakeAgent{writeRun: script},
+			Opts: Options{
+				Issue: 42, ScenarioPath: scenarioPath, WorkDir: t.TempDir(),
+				Agent: "agy", LogDir: t.TempDir(),
+			},
+		}
+		res, err := r.Run(context.Background())
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Score() != "0/1" || res.FlakyRetries != 0 {
+			t.Fatalf("Result = %+v, want 0/1 with FlakyRetries=0", res)
+		}
+		b, _ := os.ReadFile(counterFile)
+		if strings.TrimSpace(string(b)) != "1" {
+			t.Errorf("attempts = %q, want 1 (must not retry assertion failure)", strings.TrimSpace(string(b)))
+		}
+	})
+
+	t.Run("worktree pollution never retries", func(t *testing.T) {
+		worktree := t.TempDir()
+		initGitWorktree(t, worktree)
+
+		scenarioPath := filepath.Join(t.TempDir(), "42.md")
+		if err := Save(scenarioPath, "## Steps\n1. pollutes\n"); err != nil {
+			t.Fatal(err)
+		}
+		counterFile := filepath.Join(t.TempDir(), "attempts")
+		script := "#!/bin/sh\n" +
+			"n=0\n" +
+			"[ -f '" + counterFile + "' ] && n=$(cat '" + counterFile + "')\n" +
+			"echo $((n + 1)) > '" + counterFile + "'\n" +
+			"echo 'dirty' > rogue.txt\n" +
+			"exit 1\n"
+		r := &Runner{
+			Agent: &fakeAgent{writeRun: script},
+			Opts: Options{
+				Issue: 42, ScenarioPath: scenarioPath, WorkDir: worktree,
+				Agent: "agy", LogDir: t.TempDir(),
+			},
+		}
+		_, err := r.Run(context.Background())
+		if !errors.Is(err, ErrWorktreePolluted) {
+			t.Fatalf("err = %v, want ErrWorktreePolluted", err)
+		}
+		b, _ := os.ReadFile(counterFile)
+		if strings.TrimSpace(string(b)) != "1" {
+			t.Errorf("attempts = %q, want 1 (must never retry worktree pollution)", strings.TrimSpace(string(b)))
+		}
+	})
+
+	t.Run("MaxInfraRetries negative disables retry", func(t *testing.T) {
+		scenarioPath := filepath.Join(t.TempDir(), "42.md")
+		if err := Save(scenarioPath, "## Steps\n1. infra crash\n"); err != nil {
+			t.Fatal(err)
+		}
+		counterFile := filepath.Join(t.TempDir(), "attempts")
+		script := "#!/bin/sh\n" +
+			"n=0\n" +
+			"[ -f '" + counterFile + "' ] && n=$(cat '" + counterFile + "')\n" +
+			"echo $((n + 1)) > '" + counterFile + "'\n" +
+			"exit 1\n"
+		r := &Runner{
+			Agent: &fakeAgent{writeRun: script},
+			Opts: Options{
+				Issue: 42, ScenarioPath: scenarioPath, WorkDir: t.TempDir(),
+				Agent: "agy", LogDir: t.TempDir(), MaxInfraRetries: -1,
+			},
+		}
+		_, err := r.Run(context.Background())
+		if err == nil {
+			t.Fatal("Run succeeded on infra crash with MaxInfraRetries=-1, want error")
+		}
+		b, _ := os.ReadFile(counterFile)
+		if strings.TrimSpace(string(b)) != "1" {
+			t.Errorf("attempts = %q, want 1", strings.TrimSpace(string(b)))
+		}
+	})
+}

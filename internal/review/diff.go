@@ -60,6 +60,15 @@ var (
 		regexp.MustCompile(`^\s*(?:function\s+)?(test_[A-Za-z0-9_]*)\s*\(\)`),
 		regexp.MustCompile(`^\s*(?:export\s+)?(?:async\s+)?function\s+(test[A-Za-z0-9_]*)\s*\(`),
 	}
+	assertionLinePatterns = []*regexp.Regexp{
+		regexp.MustCompile(`\b(?:t|tb)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(`),
+		regexp.MustCompile(`\brequire\.[A-Za-z0-9_]+\s*\(`),
+		regexp.MustCompile(`\bassert\.[A-Za-z0-9_]+\s*\(`),
+		regexp.MustCompile(`\bassert(?:_[A-Za-z0-9_]+)?\s*(?:\(|!|\s+[^:=])`),
+		regexp.MustCompile(`\b(?:self\.)?assert[A-Z][A-Za-z0-9_]*\s*\(`),
+		regexp.MustCompile(`\bexpect\s*\(`),
+		regexp.MustCompile(`\bfail\s+["']`),
+	}
 )
 
 // AnalyzeDiff parses a unified diff deterministically, computing change stats,
@@ -241,7 +250,11 @@ func detectTampering(s diffSection) []string {
 	}
 
 	addedFuncs := map[string]bool{}
+	addedAssertions := 0
 	for _, line := range s.Added {
+		if isAssertionLine(line) {
+			addedAssertions++
+		}
 		for _, re := range deletedFuncPatterns {
 			if m := re.FindStringSubmatch(line); m != nil {
 				addedFuncs[m[1]] = true
@@ -260,7 +273,11 @@ func detectTampering(s diffSection) []string {
 	}
 
 	seenRemovedFunc := map[string]bool{}
+	removedAssertions := 0
 	for _, line := range s.Removed {
+		if isAssertionLine(line) {
+			removedAssertions++
+		}
 		for _, re := range deletedFuncPatterns {
 			if m := re.FindStringSubmatch(line); m != nil {
 				fn := m[1]
@@ -271,7 +288,27 @@ func detectTampering(s diffSection) []string {
 			}
 		}
 	}
+	if removedAssertions > 0 && (addedAssertions == 0 || removedAssertions > addedAssertions) {
+		signals = append(signals, fmt.Sprintf("removed assertions in %s (-%d/+%d)", s.Path, removedAssertions, addedAssertions))
+	}
 	return signals
+}
+
+func isAssertionLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" ||
+		strings.HasPrefix(trimmed, "//") ||
+		strings.HasPrefix(trimmed, "#") ||
+		strings.HasPrefix(trimmed, "/*") ||
+		strings.HasPrefix(trimmed, "*") {
+		return false
+	}
+	for _, re := range assertionLinePatterns {
+		if re.MatchString(trimmed) {
+			return true
+		}
+	}
+	return false
 }
 
 func isLowPriorityDiff(path string) bool {
@@ -384,7 +421,19 @@ var (
 	advisoriesHeaderPattern = regexp.MustCompile(`(?i)^#{2,3}\s+advisories\b`)
 	anyHeaderPattern        = regexp.MustCompile(`^#{1,6}\s+`)
 	numberedBulletPattern   = regexp.MustCompile(`^\d+[.)]\s+`)
+	blockersCountPattern    = regexp.MustCompile(`(?m)^BLOCKERS:\s*([1-9]\d*)\b`)
 )
+
+// HasBlockers reports whether a review comment body carries at least one
+// blocker (either a positive `BLOCKERS: N` summary or non-empty items under
+// `### BLOCKERS`).
+func HasBlockers(body string) bool {
+	if blockersCountPattern.MatchString(body) {
+		return true
+	}
+	blockers, _ := ParseFindings([]byte(body))
+	return len(blockers) > 0
+}
 
 // ParseFindings extracts items from optional `### BLOCKERS` and
 // `### ADVISORIES` sections. Legacy review outputs without those headings

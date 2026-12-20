@@ -87,6 +87,9 @@ type Options struct {
 	// MaxDiffBytes caps the PR diff size passed in the prompt; 0 defaults
 	// to DefaultMaxDiffBytes.
 	MaxDiffBytes int
+	// ScenarioTimeout caps generated scenario test execution; 0 falls back
+	// to scenario's env var / default timeout.
+	ScenarioTimeout time.Duration
 }
 
 // Runner wires the ports together.
@@ -311,6 +314,7 @@ func (r *Runner) runScenario(ctx context.Context, issue int, runDir string) (sce
 	s := &scenario.Runner{Agent: r.Agent, Opts: scenario.Options{
 		Issue: issue, ScenarioPath: path, WorkDir: runDir,
 		Agent: r.Opts.Agent, LogDir: r.Opts.LogDir,
+		ExecTimeout: r.Opts.ScenarioTimeout,
 	}}
 	return s.Run(ctx)
 }
@@ -321,6 +325,9 @@ func scenarioSummary(res scenario.Result) string {
 	b.WriteString("## シナリオ実行\n\n")
 	for _, s := range res.Steps {
 		fmt.Fprintf(&b, "- SCENARIO %d: %s — %s\n", s.Number, s.Verdict, s.Text)
+	}
+	if res.FlakyRetries > 0 {
+		fmt.Fprintf(&b, "- flaky_retries: %d\n", res.FlakyRetries)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -480,11 +487,18 @@ func LatestMarker(comments []ports.Comment) (Marker, bool) {
 // LatestMarkerFor is LatestMarker restricted to author's comments when
 // author is non-empty (issue #250). Comments without an author are still
 // accepted for compatibility with older gh output.
+func LatestMarkerFor(comments []ports.Comment, author string) (Marker, bool) {
+	m, _, ok := LatestMarkerCommentFor(comments, author)
+	return m, ok
+}
+
+// LatestMarkerCommentFor behaves like LatestMarkerFor and also returns the
+// matching comment so callers can inspect blocker summaries.
 //
 // Only the first marker in a comment counts: CommentBody writes the real
 // verdict first, so a reviewer quoting a marker from the diff cannot turn
 // a needs-work into a pass.
-func LatestMarkerFor(comments []ports.Comment, author string) (Marker, bool) {
+func LatestMarkerCommentFor(comments []ports.Comment, author string) (Marker, ports.Comment, bool) {
 	for i := len(comments) - 1; i >= 0; i-- {
 		c := comments[i]
 		if author != "" && c.Author != "" && !strings.EqualFold(c.Author, author) {
@@ -494,9 +508,9 @@ func LatestMarkerFor(comments []ports.Comment, author string) (Marker, bool) {
 		if m == nil {
 			continue
 		}
-		return Marker{SHA: strings.ToLower(m[1]), Verdict: m[2], Scenarios: m[3]}, true
+		return Marker{SHA: strings.ToLower(m[1]), Verdict: m[2], Scenarios: m[3]}, c, true
 	}
-	return Marker{}, false
+	return Marker{}, ports.Comment{}, false
 }
 
 // ParseVerdict reads only the last non-empty line. Anything but the two
