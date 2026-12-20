@@ -96,40 +96,78 @@ func ArgvForMode(agentName, prompt, mode string) ([]string, error) {
 var ErrHeadlessUnsupported = errors.New("agent has no verified headless mode")
 
 // HeadlessArgv builds the full argv (binary first) that runs the agent
-// non-interactively with permissions auto-approved, for `lead dispatch`
-// (docs/rfc-inbox-ux.md §7). Every mapping below was confirmed against the
-// CLI's own `--help` on 2026-09-08; do not add entries from memory.
+// non-interactively with permissions auto-approved and JSONL structured
+// output enabled where supported, for `lead dispatch` and write-capable
+// headless tasks (docs/rfc-inbox-ux.md §7). Every mapping below was confirmed
+// against the CLI's own `--help` on 2026-12-20; do not add entries from memory.
 //
-//	claude   -p --dangerously-skip-permissions <prompt>
-//	codex    exec --dangerously-bypass-approvals-and-sandbox <prompt>
-//	agy      --dangerously-skip-permissions --print-timeout <24h0m0s> -p <prompt>
-//	         (help: `--print-timeout` "Timeout for print mode wait (default
-//	         5m0s)"; lead passes DefaultPrintTimeout as a backstop — the
-//	         stall watchdog ends runs first, see issues #204, #215.
+//	claude   -p --dangerously-skip-permissions --output-format stream-json --verbose <prompt>
+//	         (confirmed: `--print` + `--output-format=stream-json` requires `--verbose`)
+//	codex    exec --dangerously-bypass-approvals-and-sandbox --json <prompt>
+//	agy      --dangerously-skip-permissions --print-timeout <24h0m0s> --output-format stream-json -p <prompt>
+//	         (help: `--print-timeout` "Optional time limit for print mode"; lead passes
+//	         DefaultPrintTimeout as a backstop — the stall watchdog ends runs first,
+//	         see issues #204, #215.
 //	         The prompt must directly follow -p: since agy 1.4.7 -p/--print
-//	         consumes the next token as the prompt value, so a flag between
-//	         them is eaten as the prompt and the real prompt is rejected —
-//	         issue #239)
-//	gemini   -y <prompt>            (positional prompt; -p is deprecated)
-//	opencode run --auto <prompt>
+//	         consumes the next token as the prompt value, so `--output-format`
+//	         and all other flags must precede `-p` — issue #239)
+//	gemini   -y -o stream-json -p <prompt>
+//	         (help: `-p/--prompt` runs in non-interactive headless mode,
+//	         `-y/--yolo` auto-accepts all actions, `-o stream-json` emits JSONL)
+//	opencode run --auto --format json <prompt>
 //	devin    --permission-mode dangerous -p <prompt>
 //	         (help: `--permission-mode` "dangerous" auto-approves all tools;
-//	         `-p/--print [<PROMPT>]` non-interactive, accepts an inline prompt)
+//	         `-p/--print [<PROMPT>]` non-interactive; devin has no JSONL flag)
 func HeadlessArgv(agentName, prompt string) ([]string, error) {
 	name := Resolve(agentName)
 	switch name {
 	case "claude":
-		return []string{"claude", "-p", "--dangerously-skip-permissions", prompt}, nil
+		return []string{"claude", "-p", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose", prompt}, nil
 	case "codex":
-		return []string{"codex", "exec", "--dangerously-bypass-approvals-and-sandbox", prompt}, nil
+		return []string{"codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--json", prompt}, nil
 	case "agy":
-		return []string{"agy", "--dangerously-skip-permissions", "--print-timeout", DefaultPrintTimeout.String(), "-p", prompt}, nil
+		return []string{"agy", "--dangerously-skip-permissions", "--print-timeout", DefaultPrintTimeout.String(), "--output-format", "stream-json", "-p", prompt}, nil
 	case "gemini":
-		return []string{"gemini", "-y", prompt}, nil
+		return []string{"gemini", "-y", "-o", "stream-json", "-p", prompt}, nil
 	case "opencode":
-		return []string{"opencode", "run", "--auto", prompt}, nil
+		return []string{"opencode", "run", "--auto", "--format", "json", prompt}, nil
 	case "devin":
 		return []string{"devin", "--permission-mode", "dangerous", "-p", prompt}, nil
+	}
+	return nil, fmt.Errorf("%s: %w", name, ErrHeadlessUnsupported)
+}
+
+// ReadOnlyArgv builds the full argv (binary first) that runs the agent
+// non-interactively in read-only / plan mode with JSONL structured output
+// enabled where supported, for `lead say` and `lead review` (issue #348).
+// Every mapping was verified against each CLI's `--help` on 2026-12-20:
+//
+//	claude   -p --permission-mode plan --output-format stream-json --verbose <prompt>
+//	codex    exec --sandbox read-only --json <prompt>
+//	agy      --mode plan --print-timeout <24h0m0s> --output-format stream-json -p <prompt>
+//	gemini   --approval-mode plan -o stream-json -p <prompt>
+//	opencode run --agent plan --auto --format json <prompt>
+//	         (opencode has no dedicated sandbox flag; `opencode debug agents`
+//	         exposes the built-in `plan` agent which explicitly denies `edit`,
+//	         combined with `--auto` so non-denied read tools do not block)
+//	devin    --permission-mode normal -p <prompt>
+//	         (devin has no read-only plan mode and `--sandbox` requires bwrap+socat;
+//	         `--permission-mode normal` is the safest non-auto-approving mode)
+func ReadOnlyArgv(agentName, prompt string) ([]string, error) {
+	name := Resolve(agentName)
+	switch name {
+	case "claude":
+		return []string{"claude", "-p", "--permission-mode", "plan", "--output-format", "stream-json", "--verbose", prompt}, nil
+	case "codex":
+		return []string{"codex", "exec", "--sandbox", "read-only", "--json", prompt}, nil
+	case "agy":
+		return []string{"agy", "--mode", "plan", "--print-timeout", DefaultPrintTimeout.String(), "--output-format", "stream-json", "-p", prompt}, nil
+	case "gemini":
+		return []string{"gemini", "--approval-mode", "plan", "-o", "stream-json", "-p", prompt}, nil
+	case "opencode":
+		return []string{"opencode", "run", "--agent", "plan", "--auto", "--format", "json", prompt}, nil
+	case "devin":
+		return []string{"devin", "--permission-mode", "normal", "-p", prompt}, nil
 	}
 	return nil, fmt.Errorf("%s: %w", name, ErrHeadlessUnsupported)
 }

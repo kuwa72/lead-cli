@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/kuwa72/lead-cli/internal/adapters/agent"
+	"github.com/kuwa72/lead-cli/internal/logtail"
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/projinit"
 	"github.com/kuwa72/lead-cli/internal/scenario"
@@ -96,6 +97,9 @@ type Options struct {
 type Runner struct {
 	Gh    ports.GhClient
 	Agent AgentRunner
+	// ScenarioAgent generates and runs throwaway scenario tests (write/exec
+	// required). Nil falls back to Agent.
+	ScenarioAgent AgentRunner
 	// Git creates the PR-head worktree when WorkDir is on another commit.
 	// Nil keeps the reviewer in WorkDir.
 	Git  GitRunner
@@ -200,7 +204,7 @@ func (r *Runner) Review(ctx context.Context) (Result, error) {
 		return Result{}, fmt.Errorf("review: write prompt: %w", err)
 	}
 	defer os.Remove(promptPath)
-	argv, err := agent.HeadlessArgv(r.Opts.Agent, PromptInstruction(promptPath))
+	argv, err := agent.ReadOnlyArgv(r.Opts.Agent, PromptInstruction(promptPath))
 	if err != nil {
 		return Result{}, fmt.Errorf("review: %w", err)
 	}
@@ -214,12 +218,13 @@ func (r *Runner) Review(ctx context.Context) (Result, error) {
 	defer cleanup()
 	logPath := filepath.Join(r.Opts.LogDir, fmt.Sprintf("review-%d-%s.log", pr, stamp))
 	out, runErr := r.Agent.Run(ctx, runDir, argv, logPath)
-	blockers, advisories := ParseFindings(out)
+	assistantOut := []byte(logtail.ExtractAssistantText(string(out)))
+	blockers, advisories := ParseFindings(assistantOut)
 	res := Result{
 		PR:               pr,
 		Issue:            issueNumber,
 		HeadSHA:          headSHA,
-		Output:           string(out),
+		Output:           string(assistantOut),
 		LogPath:          logPath,
 		Blockers:         blockers,
 		Advisories:       advisories,
@@ -231,7 +236,7 @@ func (r *Runner) Review(ctx context.Context) (Result, error) {
 		return res, fmt.Errorf("review: PR #%d: %w", pr, runErr)
 	}
 
-	verdict, ok := ParseVerdict(out)
+	verdict, ok := ParseVerdict(assistantOut)
 	if !ok {
 		res.Verdict = VerdictInvalid
 		res.Message = fmt.Sprintf("review: PR #%d: verdict line missing or unrecognized; treated as fail (log: %s)", pr, logPath)
@@ -246,7 +251,7 @@ func (r *Runner) Review(ctx context.Context) (Result, error) {
 	scRes, scErr := r.runScenario(ctx, issueNumber, runDir)
 	passed, total := scRes.Passed, scRes.Total
 	if total == 0 {
-		if p, t, ok := ParseScenarioScore(out); ok {
+		if p, t, ok := ParseScenarioScore(assistantOut); ok {
 			passed, total = p, t
 		}
 	}
@@ -258,9 +263,9 @@ func (r *Runner) Review(ctx context.Context) (Result, error) {
 	}
 	if scErr != nil {
 		res.ScenarioError = true
-		res.Output = strings.TrimRight(string(out), "\n") + "\n\n## シナリオ実行\n\ngenerated tests failed to run: " + scErr.Error()
+		res.Output = strings.TrimRight(string(assistantOut), "\n") + "\n\n## シナリオ実行\n\ngenerated tests failed to run: " + scErr.Error()
 	} else if total > 0 {
-		res.Output = strings.TrimRight(string(out), "\n") + "\n\n" + scenarioSummary(scRes)
+		res.Output = strings.TrimRight(string(assistantOut), "\n") + "\n\n" + scenarioSummary(scRes)
 	}
 	label := state.ReviewNeedsWorkLabel
 	if res.Passed {
@@ -311,7 +316,11 @@ func (r *Runner) runScenario(ctx context.Context, issue int, runDir string) (sce
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return scenario.Result{}, nil
 	}
-	s := &scenario.Runner{Agent: r.Agent, Opts: scenario.Options{
+	scAgent := r.ScenarioAgent
+	if scAgent == nil {
+		scAgent = r.Agent
+	}
+	s := &scenario.Runner{Agent: scAgent, Opts: scenario.Options{
 		Issue: issue, ScenarioPath: path, WorkDir: runDir,
 		Agent: r.Opts.Agent, LogDir: r.Opts.LogDir,
 		ExecTimeout: r.Opts.ScenarioTimeout,
@@ -516,7 +525,8 @@ func LatestMarkerCommentFor(comments []ports.Comment, author string) (Marker, po
 // ParseVerdict reads only the last non-empty line. Anything but the two
 // exact verdict lines is invalid: ambiguous output never counts as pass.
 func ParseVerdict(out []byte) (string, bool) {
-	lines := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n")
+	text := logtail.ExtractAssistantText(string(out))
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {

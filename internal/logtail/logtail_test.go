@@ -200,3 +200,153 @@ func TestSummarize_EmptyAndLargeFileTailCap(t *testing.T) {
 		t.Errorf("large summary = %+v", ls)
 	}
 }
+
+func TestSummarizeText_AgyStreamJSON(t *testing.T) {
+	raw := strings.Join([]string{
+		`{"event":"init","conversation_id":"c1","init":{"cwd":"/tmp/repo"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":0,"state":"DONE","step_type":"user_input"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"VERDICT: "}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"pass\n","usage":{"input_tokens":18000,"output_tokens":320}}}`,
+		`{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"VERDICT: pass\n","usage":{"input_tokens":18899,"output_tokens":340}}}`,
+	}, "\n")
+
+	got := SummarizeText(raw)
+	if got.Format != "jsonl" {
+		t.Fatalf("Format = %q, want jsonl", got.Format)
+	}
+	if got.ToolCalls != 1 || got.LastTool != "read_file" {
+		t.Errorf("tools = (%d, %q), want (1, read_file)", got.ToolCalls, got.LastTool)
+	}
+	if got.LastStep != "VERDICT: pass" {
+		t.Errorf("LastStep = %q, want VERDICT: pass", got.LastStep)
+	}
+	if got.InputTokens != 18899 || got.OutputTokens != 340 {
+		t.Errorf("tokens = (%d, %d), want (18899, 340)", got.InputTokens, got.OutputTokens)
+	}
+
+	errRaw := strings.Join([]string{
+		`{"event":"init","conversation_id":"c2"}`,
+		`{"event":"result","result":{"conversation_id":"c2","status":"ERROR","error":"print timeout after 5s"}}`,
+	}, "\n")
+	egot := SummarizeText(errRaw)
+	if !strings.Contains(egot.LastError, "print timeout after 5s") {
+		t.Errorf("agy error LastError = %q, want print timeout", egot.LastError)
+	}
+}
+
+func TestExtractAssistantText_CLIFormats(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "claude result wins over earlier assistant chatter",
+			raw: strings.Join([]string{
+				`{"type":"system","subtype":"init"}`,
+				`{"type":"assistant","message":{"content":[{"type":"text","text":"Reading diff..."},{"type":"tool_use","id":"t1","name":"Read"}]}}`,
+				`{"type":"assistant","message":{"content":[{"type":"text","text":"## Review\nVERDICT: pass"}]}}`,
+				`{"type":"result","subtype":"success","is_error":false,"result":"## Review\nVERDICT: pass"}`,
+			}, "\n"),
+			want: "## Review\nVERDICT: pass",
+		},
+		{
+			name: "claude assistant fallback when result absent",
+			raw: strings.Join([]string{
+				`{"type":"assistant","message":{"content":[{"type":"text","text":"first turn"}]}}`,
+				`{"type":"assistant","message":{"content":[{"type":"text","text":"final turn"}]}}`,
+			}, "\n"),
+			want: "final turn",
+		},
+		{
+			name: "codex agent_message takes last message",
+			raw: strings.Join([]string{
+				`{"type":"thread.started","thread_id":"th_1"}`,
+				`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"inspecting files"}}`,
+				`{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"go test"}}`,
+				`{"type":"item.completed","item":{"id":"i3","type":"agent_message","text":"SMOKE: pass"}}`,
+			}, "\n"),
+			want: "SMOKE: pass",
+		},
+		{
+			name: "gemini streaming delta messages",
+			raw: strings.Join([]string{
+				`{"type":"message","role":"assistant","content":"Checking repo"}`,
+				`{"type":"tool_use","tool_name":"read_file","tool_id":"g1"}`,
+				`{"type":"message","role":"assistant","content":"VERDICT: ","delta":true}`,
+				`{"type":"message","role":"assistant","content":"pass","delta":true}`,
+				`{"type":"result","status":"success","stats":{"input_tokens":100,"output_tokens":10}}`,
+			}, "\n"),
+			want: "VERDICT: pass",
+		},
+		{
+			name: "gemini result response overrides",
+			raw: strings.Join([]string{
+				`{"type":"message","role":"assistant","content":"partial"}`,
+				`{"type":"result","status":"success","response":"[{\"title\":\"t\",\"body\":\"b\"}]"}`,
+			}, "\n"),
+			want: `[{"title":"t","body":"b"}]`,
+		},
+		{
+			name: "opencode text events in final step",
+			raw: strings.Join([]string{
+				`{"type":"step_start","part":{"type":"step-start"}}`,
+				`{"type":"text","part":{"type":"text","text":"thinking..."}}`,
+				`{"type":"tool_use","part":{"type":"tool","tool":"read"}}`,
+				`{"type":"step_start","part":{"type":"step-start"}}`,
+				`{"type":"text","part":{"type":"text","text":"VERDICT: "}}`,
+				`{"type":"text","part":{"type":"text","text":"needs-work"}}`,
+				`{"type":"step_finish","part":{"type":"step-finish","cost":0.01}}`,
+			}, "\n"),
+			want: "VERDICT: needs-work",
+		},
+		{
+			name: "agy stream-json result response",
+			raw: strings.Join([]string{
+				`{"event":"init","conversation_id":"c1"}`,
+				`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"OK"}}`,
+				`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\n"}}`,
+				`{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"## Summary\nVERDICT: pass\n"}}`,
+			}, "\n"),
+			want: "## Summary\nVERDICT: pass\n",
+		},
+		{
+			name: "agy stream-json deltas without result",
+			raw: strings.Join([]string{
+				`{"event":"init","conversation_id":"c1"}`,
+				`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"SMOKE: "}}`,
+				`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"pass"}}`,
+			}, "\n"),
+			want: "SMOKE: pass",
+		},
+		{
+			name: "mixed corrupt json lines skipped",
+			raw: strings.Join([]string{
+				`not json warning`,
+				`{"type":"assistant","message":{"content":[{"type":"text","text":"VERDICT: pass"}]}}`,
+				`{corrupt json`,
+			}, "\n"),
+			want: "VERDICT: pass",
+		},
+		{
+			name: "plain text passes through unmodified",
+			raw:  "## Findings\nEverything looks good.\nVERDICT: pass\n",
+			want: "## Findings\nEverything looks good.\nVERDICT: pass\n",
+		},
+		{
+			name: "single json draft object passes through unmodified",
+			raw:  `{"title":"old","body":"new body"}`,
+			want: `{"title":"old","body":"new body"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ExtractAssistantText(tc.raw); got != tc.want {
+				t.Errorf("ExtractAssistantText() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

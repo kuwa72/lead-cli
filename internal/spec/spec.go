@@ -28,6 +28,7 @@ import (
 
 	"github.com/kuwa72/lead-cli/internal/adapters/agent"
 	"github.com/kuwa72/lead-cli/internal/issuecheck"
+	"github.com/kuwa72/lead-cli/internal/logtail"
 	"github.com/kuwa72/lead-cli/internal/notify"
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/prompter"
@@ -373,7 +374,7 @@ func (r *Runner) redraft(ctx context.Context, opts Options, oneLiner string) (Re
 }
 
 func (r *Runner) runAgent(ctx context.Context, opts Options, prompt string) ([]byte, string, error) {
-	argv, err := agent.HeadlessArgv(opts.Agent, prompt)
+	argv, err := agent.ReadOnlyArgv(opts.Agent, prompt)
 	if err != nil {
 		return nil, "", fmt.Errorf("say: %w", err)
 	}
@@ -552,10 +553,11 @@ func Validate(drafts []Draft) error {
 }
 
 // ParseDrafts extracts the JSON array of drafts from agent output. It
-// tolerates ``` fences and leading/trailing prose; a single object is
-// accepted as a one-element array.
+// tolerates JSONL agent streams, ``` fences, and leading/trailing prose;
+// a single object is accepted as a one-element array.
 func ParseDrafts(raw []byte) ([]Draft, error) {
-	payload, err := extractJSON(raw)
+	extracted := []byte(logtail.ExtractAssistantText(string(raw)))
+	payload, err := extractJSON(extracted)
 	if err != nil {
 		return nil, err
 	}
@@ -784,6 +786,9 @@ type ExecRunner struct {
 	// Fallbacks lists fallback agent names to try sequentially when the
 	// running agent fails with a quota, rate-limit, or auth error (issue #337, #346).
 	Fallbacks []string
+	// ReadOnly enforces agent.ReadOnlyArgv for both the primary command and
+	// any fallback agents (used by read-only workflows such as `say` and `review`).
+	ReadOnly bool
 }
 
 var _ AgentRunner = (*ExecRunner)(nil)
@@ -800,6 +805,13 @@ func (e *ExecRunner) Run(ctx context.Context, dir string, argv []string, logPath
 	}
 
 	curArgv := argv
+	if e.ReadOnly {
+		roArgv, rerr := agent.ReadOnlyArgv(argv[0], prompt)
+		if rerr != nil {
+			return nil, rerr
+		}
+		curArgv = roArgv
+	}
 	for idx := 0; ; idx++ {
 		startOffset := logSize(logPath)
 		out, err := e.runOnce(ctx, dir, curArgv, logPath)
@@ -810,7 +822,13 @@ func (e *ExecRunner) Run(ctx context.Context, dir string, argv []string, logPath
 		if !agent.IsFailoverError(err.Error() + "\n" + excerpt) {
 			return out, err
 		}
-		nextArgv, herr := agent.HeadlessArgv(fallbacks[idx], prompt)
+		var nextArgv []string
+		var herr error
+		if e.ReadOnly {
+			nextArgv, herr = agent.ReadOnlyArgv(fallbacks[idx], prompt)
+		} else {
+			nextArgv, herr = agent.HeadlessArgv(fallbacks[idx], prompt)
+		}
 		if herr != nil {
 			return out, herr
 		}

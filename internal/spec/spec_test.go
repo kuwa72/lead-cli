@@ -265,6 +265,27 @@ func TestParseDraft_RequiresExactlyOne(t *testing.T) {
 	}
 }
 
+func TestParseDrafts_JSONLStreams(t *testing.T) {
+	claudeJSONL := strings.Join([]string{
+		`{"type":"system","subtype":"init"}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"Inspecting repo..."},{"type":"tool_use","id":"t1","name":"Read"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"[{\"title\":\"feat(cli): jsonl\",\"body\":\"## Mode\\nimplement\"}]"}`,
+	}, "\n")
+	got, err := ParseDrafts([]byte(claudeJSONL))
+	if err != nil || len(got) != 1 || got[0].Title != "feat(cli): jsonl" {
+		t.Fatalf("ParseDrafts(claudeJSONL) = %+v, %v", got, err)
+	}
+
+	agyJSONL := strings.Join([]string{
+		`{"event":"init","conversation_id":"c1"}`,
+		`{"event":"result","result":{"status":"SUCCESS","response":"{\"title\":\"fix: redraft\",\"body\":\"updated\"}"}}`,
+	}, "\n")
+	d, err := ParseDraft([]byte(agyJSONL))
+	if err != nil || d.Title != "fix: redraft" || d.Body != "updated" {
+		t.Fatalf("ParseDraft(agyJSONL) = %+v, %v", d, err)
+	}
+}
+
 // --- validation -----------------------------------------------------------------
 
 func TestValidate_RejectsBadTitles(t *testing.T) {
@@ -312,13 +333,17 @@ func TestSay_CreatesIssuesWithLabelAndCrossReferences(t *testing.T) {
 		t.Fatalf("agent calls = %d", len(ag.Calls))
 	}
 	call := ag.Calls[0]
-	wantArgv := []string{"claude", "-p", "--dangerously-skip-permissions"}
+	wantArgv := []string{"claude", "-p", "--permission-mode", "plan", "--output-format", "stream-json", "--verbose"}
+	if len(call.Argv) != len(wantArgv)+1 {
+		t.Fatalf("argv = %q, want prefix %q + prompt", call.Argv, wantArgv)
+	}
 	for i, w := range wantArgv {
 		if call.Argv[i] != w {
 			t.Fatalf("argv = %q, want prefix %q", call.Argv, wantArgv)
 		}
 	}
-	if !strings.Contains(call.Argv[3], "一言") || !strings.Contains(call.Argv[3], "TDD required") {
+	prompt := call.Argv[len(call.Argv)-1]
+	if !strings.Contains(prompt, "一言") || !strings.Contains(prompt, "TDD required") {
 		t.Errorf("prompt lacks one-liner/rules")
 	}
 	if call.Dir != r.Opts.WorkDir || !strings.HasPrefix(call.LogPath, r.Opts.LogDir) || !strings.HasSuffix(call.LogPath, ".log") {
@@ -518,7 +543,7 @@ func TestSay_ReadsAgentsMdFromWorkDir(t *testing.T) {
 	if _, err := r.Say(context.Background(), "x"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ag.Calls[0].Argv[3], "no grep tests") {
+	if !strings.Contains(ag.Calls[0].Argv[len(ag.Calls[0].Argv)-1], "no grep tests") {
 		t.Error("AGENTS.md not inlined into prompt")
 	}
 	// Missing AGENTS.md → default rules.
@@ -527,7 +552,7 @@ func TestSay_ReadsAgentsMdFromWorkDir(t *testing.T) {
 	if _, err := r2.Say(context.Background(), "x"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ag2.Calls[0].Argv[3], DefaultRules) {
+	if !strings.Contains(ag2.Calls[0].Argv[len(ag2.Calls[0].Argv)-1], DefaultRules) {
 		t.Error("default rules not used")
 	}
 }
@@ -544,7 +569,7 @@ func TestSay_FollowUpFetchesParentAndReferencesIt(t *testing.T) {
 	if len(gh.ViewCalls) != 1 || gh.ViewCalls[0] != 42 {
 		t.Errorf("view calls = %v", gh.ViewCalls)
 	}
-	prompt := ag.Calls[0].Argv[3]
+	prompt := ag.Calls[0].Argv[len(ag.Calls[0].Argv)-1]
 	if !strings.Contains(prompt, "#42") || !strings.Contains(prompt, "ready を払い出す") {
 		t.Error("prompt lacks parent issue")
 	}
@@ -590,7 +615,7 @@ func TestSay_RedraftEditsLabelsAndComments(t *testing.T) {
 	if len(gh.CommentsCalls) != 1 || gh.CommentsCalls[0] != 7 {
 		t.Errorf("comments calls = %v", gh.CommentsCalls)
 	}
-	prompt := ag.Calls[0].Argv[3]
+	prompt := ag.Calls[0].Argv[len(ag.Calls[0].Argv)-1]
 	if !strings.Contains(prompt, "exit code も見たい") || !strings.Contains(prompt, "#7") {
 		t.Error("prompt lacks issue/comments")
 	}
@@ -754,7 +779,7 @@ func TestExecRunner_QuotaErrorFailsOverToFallbackAgent(t *testing.T) {
 		t.Error("expected primary claude to be invoked")
 	}
 	gotCodex := testutil.LogLines(t, codexLog)
-	wantCodex := []string{"<exec>", "<--dangerously-bypass-approvals-and-sandbox>", "<my prompt>"}
+	wantCodex := []string{"<exec>", "<--dangerously-bypass-approvals-and-sandbox>", "<--json>", "<my prompt>"}
 	if !reflect.DeepEqual(gotCodex, wantCodex) {
 		t.Errorf("codex argv = %q, want %q", gotCodex, wantCodex)
 	}
@@ -804,6 +829,30 @@ func TestExecRunner_ChainedFallbackIgnoresStale429FromPriorAttempt(t *testing.T)
 	}
 	if _, statErr := os.Stat(geminiLog); statErr == nil {
 		t.Errorf("gemini should not have been called when codex failed with non-quota error")
+	}
+}
+
+func TestExecRunner_ReadOnlyUsesReadOnlyArgvAndFallback(t *testing.T) {
+	claudeLog := testutil.InstallDummy(t, "claude", `echo "429 Too Many Requests" >&2; exit 1`)
+	codexLog := testutil.InstallDummy(t, "codex", `echo '[{"title":"t","body":"b"}]'`)
+	r := &ExecRunner{Fallbacks: []string{"codex"}, ReadOnly: true}
+	logPath := filepath.Join(t.TempDir(), "say.log")
+	out, err := r.Run(context.Background(), t.TempDir(), []string{"claude", "-p", "--dangerously-skip-permissions", "my prompt"}, logPath)
+	if err != nil {
+		t.Fatalf("Run failed after read-only fallback: %v", err)
+	}
+	if strings.TrimSpace(string(out)) != `[{"title":"t","body":"b"}]` {
+		t.Errorf("stdout = %q", out)
+	}
+	gotClaude := testutil.LogLines(t, claudeLog)
+	wantClaude := []string{"<-p>", "<--permission-mode>", "<plan>", "<--output-format>", "<stream-json>", "<--verbose>", "<my prompt>"}
+	if !reflect.DeepEqual(gotClaude, wantClaude) {
+		t.Errorf("primary claude read-only argv = %q, want %q", gotClaude, wantClaude)
+	}
+	gotCodex := testutil.LogLines(t, codexLog)
+	wantCodex := []string{"<exec>", "<--sandbox>", "<read-only>", "<--json>", "<my prompt>"}
+	if !reflect.DeepEqual(gotCodex, wantCodex) {
+		t.Errorf("fallback codex read-only argv = %q, want %q", gotCodex, wantCodex)
 	}
 }
 

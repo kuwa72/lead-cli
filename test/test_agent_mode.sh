@@ -59,7 +59,7 @@ python3 -c "import json; d=json.load(open('$STATE')); assert d['workflows'][0]['
 # 2. Test claude with --agent-mode dangerous
 "$tmp/lead" clean 83 > /dev/null 2>&1 || true
 out_claude=$("$tmp/lead" run 83 --agent claude --agent-mode dangerous)
-echo "$out_claude" | grep -F -- "claude -p --dangerously-skip-permissions" > /dev/null || fail "missing claude batch flags"
+echo "$out_claude" | grep -F -- "claude -p --dangerously-skip-permissions --output-format stream-json --verbose" > /dev/null || fail "missing claude batch flags"
 python3 -c "import json; d=json.load(open('$STATE')); assert d['workflows'][0]['agent_mode'] == 'dangerous', d['workflows'][0]" || fail "state agent_mode != dangerous"
 
 # 3. Test default (interactive) mode

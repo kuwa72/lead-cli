@@ -148,11 +148,11 @@ func TestOnce_CompletedIssueCleansUp(t *testing.T) {
 	if c.Dir != wantDir {
 		t.Errorf("launch dir = %q, want %q", c.Dir, wantDir)
 	}
-	wantHead := []string{"claude", "-p", "--dangerously-skip-permissions"}
-	if !reflect.DeepEqual(c.Argv[:3], wantHead) {
-		t.Errorf("argv head = %q, want %q", c.Argv[:3], wantHead)
+	wantHead := []string{"claude", "-p", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"}
+	if len(c.Argv) != len(wantHead)+1 || !reflect.DeepEqual(c.Argv[:len(wantHead)], wantHead) {
+		t.Errorf("argv head = %q, want %q", c.Argv, wantHead)
 	}
-	prompt := c.Argv[3]
+	prompt := c.Argv[len(c.Argv)-1]
 	for _, want := range []string{"Issue #7: dispatch me", "body", "gh pr create", "終了する"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q:\n%s", want, prompt)

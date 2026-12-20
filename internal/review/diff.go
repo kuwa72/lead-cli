@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/kuwa72/lead-cli/internal/logtail"
 )
 
 // DefaultMaxDiffBytes caps the PR diff size passed to the LLM reviewer so
@@ -445,7 +447,8 @@ func ParseFindings(out []byte) (blockers, advisories []string) {
 		secAdvisories
 	)
 	section := secNone
-	lines := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n")
+	text := logtail.ExtractAssistantText(string(out))
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	for _, raw := range lines {
 		trimmed := strings.TrimSpace(raw)
 		switch {
