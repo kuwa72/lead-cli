@@ -87,6 +87,49 @@ func TestDoctor_ReportsAndFailsOnAuthViaCLI(t *testing.T) {
 	}
 }
 
+func TestDoctor_ChecksInboxConfigAgentsLocksAndLandingViaCLI(t *testing.T) {
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	stateFile := filepath.Join(stateDir, "workflows.json")
+	if err := os.WriteFile(filepath.Join(stateDir, "inbox-config.json"), []byte(`{"agents":{"impl":"claude","spec":"missing-spec-agent"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stateDir, "locks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "locks", "o-r.lock"), []byte(`{"pid":999999}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stateDir, "landing"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "landing", "19.json"), []byte(`{"issue":19,"pr":21,"stage":"ci","pid":999999}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := executeWith(t,
+		Deps{
+			Gh:        &testutil.FakeGhClient{},
+			Home:      home,
+			StateFile: stateFile,
+			LookPath: func(name string) (string, error) {
+				if name == "claude" {
+					return "/usr/bin/claude", nil
+				}
+				return "", errors.New("missing")
+			},
+		},
+		"doctor", "--offline", "--shell", "bash")
+	if err != nil {
+		t.Fatalf("doctor offline with optional warnings: %v\n%s", err, out)
+	}
+	for _, want := range []string{"ok inbox-config", "-- configured agents", "missing-spec-agent", "-- locks", "-- landing", "#19"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("doctor output missing %q:\n%s", want, out)
+		}
+	}
+}
+
 func TestUpdate_CheckViaCLI(t *testing.T) {
 	// executeWith stamps Version v0.0.0-test: equal tag = up-to-date.
 	out, err := executeWith(t,

@@ -3,9 +3,11 @@ package doctor
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/kuwa72/lead-cli/internal/landing"
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/testutil"
 )
@@ -251,5 +253,73 @@ func TestRun_ProjectCheckFollowsEnable(t *testing.T) {
 	rep = Run(d)
 	if proj := findCheck(rep, "project"); !proj.OK {
 		t.Errorf("project check = %+v, want ok with a managed block", proj)
+	}
+}
+
+func TestRun_InboxConfigAgentsAndStaleLocksLandingOffline(t *testing.T) {
+	stateDir := t.TempDir()
+	d := baseDeps()
+	d.Offline = true
+	d.StateDir = stateDir
+	d.LookPath = func(name string) (string, error) {
+		if name == "claude" || name == "codex" {
+			return "/usr/bin/" + name, nil
+		}
+		return "", errMissing
+	}
+
+	// 1. Invalid JSON inbox-config.json -> optional warning
+	cfgPath := filepath.Join(stateDir, "inbox-config.json")
+	if err := os.WriteFile(cfgPath, []byte("{invalid"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep := Run(d)
+	if !rep.OK() {
+		t.Fatalf("rep.OK() = false on invalid inbox-config.json, want true (optional warning)")
+	}
+	if c := findCheck(rep, "inbox-config"); c.Name == "" || c.OK {
+		t.Errorf("inbox-config on invalid JSON = %+v, want non-OK check", c)
+	}
+
+	// 2. Valid JSON with missing role agents (spec=gemini, fallbacks=[opencode])
+	validCfg := `{"agent":"claude","agents":{"impl":"claude","spec":"gemini","review":"codex","fallbacks":["opencode"]}}`
+	if err := os.WriteFile(cfgPath, []byte(validCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep = Run(d)
+	if c := findCheck(rep, "inbox-config"); !c.OK {
+		t.Errorf("inbox-config on valid JSON = %+v, want OK", c)
+	}
+	ca := findCheck(rep, "configured agents")
+	if ca.Name == "" || ca.OK || !strings.Contains(ca.Detail, "gemini") || !strings.Contains(ca.Detail, "opencode") {
+		t.Errorf("configured agents with missing binaries = %+v, want missing gemini/opencode", ca)
+	}
+
+	// 3. All configured role agents present on PATH -> OK
+	d.LookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	rep = Run(d)
+	if ca := findCheck(rep, "configured agents"); !ca.OK {
+		t.Errorf("configured agents when all on PATH = %+v, want OK", ca)
+	}
+
+	// 4. Stale locks/*.lock and landing/*.json detected offline
+	locksDir := filepath.Join(stateDir, "locks")
+	if err := os.MkdirAll(locksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(locksDir, "o-r.lock"), []byte(`{"pid":999999,"repo":"o/r"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := landing.Write(stateDir, landing.State{Issue: 42, PR: 99, Stage: landing.StageCI, PID: 999999}); err != nil {
+		t.Fatal(err)
+	}
+	d.ProcessAlive = func(pid int) bool { return false }
+
+	rep = Run(d)
+	if lc := findCheck(rep, "locks"); lc.Name == "" || lc.OK {
+		t.Errorf("locks with stale lock file = %+v, want non-OK warning", lc)
+	}
+	if ld := findCheck(rep, "landing"); ld.Name == "" || ld.OK || !strings.Contains(ld.Detail, "42") {
+		t.Errorf("landing with stale 42.json = %+v, want non-OK warning mentioning #42", ld)
 	}
 }

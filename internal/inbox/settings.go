@@ -14,6 +14,8 @@ const (
 	IssueCreationAI     = "ai"
 )
 
+const settingsItemCount = 4
+
 // AgentRoles splits the spec AI, the implementation AI, and the independent
 // reviewer (docs/rfc-inbox-ux.md §13, issues #231, #246). Empty fields fall
 // back to the shared Agent setting, so `agents` stays optional.
@@ -102,10 +104,10 @@ func (m Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeList
 		return m, nil
 	case tea.KeyUp:
-		m.settingsCursor = (m.settingsCursor - 1 + 3) % 4
+		m.settingsCursor = (m.settingsCursor - 1 + settingsItemCount) % settingsItemCount
 		return m, nil
 	case tea.KeyDown:
-		m.settingsCursor = (m.settingsCursor + 1) % 4
+		m.settingsCursor = (m.settingsCursor + 1) % settingsItemCount
 		return m, nil
 	case tea.KeyEnter, tea.KeySpace, tea.KeyRight:
 		return m.cycleSetting(1)
@@ -114,10 +116,10 @@ func (m Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyRunes:
 		switch string(msg.Runes) {
 		case "k":
-			m.settingsCursor = (m.settingsCursor - 1 + 3) % 4
+			m.settingsCursor = (m.settingsCursor - 1 + settingsItemCount) % settingsItemCount
 			return m, nil
 		case "j":
-			m.settingsCursor = (m.settingsCursor + 1) % 4
+			m.settingsCursor = (m.settingsCursor + 1) % settingsItemCount
 			return m, nil
 		case "h":
 			return m.cycleSetting(-1)

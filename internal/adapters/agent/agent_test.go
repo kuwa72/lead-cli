@@ -282,3 +282,51 @@ func TestLaunchInDir_AllKnownAgents(t *testing.T) {
 		}
 	}
 }
+
+func TestIsAuthErrorAndFailoverError(t *testing.T) {
+	authCases := []string{
+		"Error: 401 Unauthorized",
+		"OAuth session expired. Please run login again.",
+		"Invalid 'Authorization' header",
+		"authentication failed: token invalid",
+		"You are not logged in.",
+		"login required to continue",
+	}
+	for _, msg := range authCases {
+		if !IsAuthError(msg) {
+			t.Errorf("IsAuthError(%q) = false, want true", msg)
+		}
+		if !IsFailoverError(msg) {
+			t.Errorf("IsFailoverError(%q) = false, want true", msg)
+		}
+	}
+
+	quotaCases := []string{
+		"429 Too Many Requests",
+		"API rate limit exceeded",
+		"insufficient_quota",
+	}
+	for _, msg := range quotaCases {
+		if IsAuthError(msg) {
+			t.Errorf("IsAuthError(%q) = true for quota error, want false", msg)
+		}
+		if !IsFailoverError(msg) {
+			t.Errorf("IsFailoverError(%q) = false for quota error, want true", msg)
+		}
+	}
+
+	nonFailoverCases := []string{
+		"",
+		"unexpected syntax error",
+		"exit status 1",
+		"FAIL: TestFoo expected 1 got 2",
+	}
+	for _, msg := range nonFailoverCases {
+		if IsAuthError(msg) {
+			t.Errorf("IsAuthError(%q) = true, want false", msg)
+		}
+		if IsFailoverError(msg) {
+			t.Errorf("IsFailoverError(%q) = true, want false", msg)
+		}
+	}
+}

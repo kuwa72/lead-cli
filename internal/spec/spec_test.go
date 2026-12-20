@@ -760,6 +760,26 @@ func TestExecRunner_QuotaErrorFailsOverToFallbackAgent(t *testing.T) {
 	}
 }
 
+func TestExecRunner_AuthErrorFailsOverToFallbackAgent(t *testing.T) {
+	claudeLog := testutil.InstallDummy(t, "claude", `echo "OAuth session expired. Please login." >&2; exit 1`)
+	codexLog := testutil.InstallDummy(t, "codex", `echo '[{"title":"t","body":"b"}]'`)
+	r := &ExecRunner{Fallbacks: []string{"codex"}}
+	logPath := filepath.Join(t.TempDir(), "say.log")
+	out, err := r.Run(context.Background(), t.TempDir(), []string{"claude", "-p", "--dangerously-skip-permissions", "my prompt"}, logPath)
+	if err != nil {
+		t.Fatalf("Run failed after auth fallback: %v", err)
+	}
+	if strings.TrimSpace(string(out)) != `[{"title":"t","body":"b"}]` {
+		t.Errorf("stdout = %q, want codex output", out)
+	}
+	if len(testutil.LogLines(t, claudeLog)) == 0 {
+		t.Error("expected primary claude to be invoked")
+	}
+	if len(testutil.LogLines(t, codexLog)) == 0 {
+		t.Error("expected fallback codex to be invoked on auth error")
+	}
+}
+
 func TestExecRunner_NonQuotaErrorDoesNotFallback(t *testing.T) {
 	testutil.InstallDummy(t, "claude", `echo "unexpected syntax error" >&2; exit 1`)
 	codexLog := testutil.InstallDummy(t, "codex", `echo ok`)

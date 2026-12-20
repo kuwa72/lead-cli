@@ -33,6 +33,7 @@ import (
 	"github.com/kuwa72/lead-cli/internal/adapters/agent"
 	"github.com/kuwa72/lead-cli/internal/adapters/git"
 	"github.com/kuwa72/lead-cli/internal/doctor"
+	"github.com/kuwa72/lead-cli/internal/landing"
 	"github.com/kuwa72/lead-cli/internal/ledger"
 	"github.com/kuwa72/lead-cli/internal/logtail"
 	"github.com/kuwa72/lead-cli/internal/notify"
@@ -128,6 +129,28 @@ func (o Options) agentChain() []string {
 // API rate limit, quota exhaustion, or service overload (issue #310).
 func IsQuotaError(waitErr error, logExcerpt string) bool {
 	return agent.IsQuotaError(waitErr, logExcerpt)
+}
+
+func combineErrorText(waitErr error, logExcerpt string) string {
+	if waitErr == nil {
+		return logExcerpt
+	}
+	if logExcerpt == "" {
+		return waitErr.Error()
+	}
+	return logExcerpt + "\n" + waitErr.Error()
+}
+
+// IsAuthError reports whether an agent exit error or log tail indicates an
+// authentication or session expiration failure.
+func IsAuthError(waitErr error, logExcerpt string) bool {
+	return agent.IsAuthError(combineErrorText(waitErr, logExcerpt))
+}
+
+// IsFailoverError reports whether an agent exit error or log tail indicates a
+// quota/rate-limit or authentication failure suitable for fallback failover.
+func IsFailoverError(waitErr error, logExcerpt string) bool {
+	return agent.IsFailoverError(combineErrorText(waitErr, logExcerpt))
 }
 
 // Process is a started agent.
@@ -885,11 +908,14 @@ func (d *Dispatcher) runOne(ctx context.Context, opts Options, number int) (res 
 	res = Result{Issue: number}
 	started := time.Now()
 	repo := ""
+	originURL := ""
+	repoRoot := ""
 	slug := ""
 	if root, err := d.Git.RepoRoot(opts.WorkDir); err == nil {
-		origin := d.Git.OriginURL(root)
-		repo = RepoKey(origin)
-		slug = git.RepoSlug(origin)
+		repoRoot = root
+		originURL = d.Git.OriginURL(root)
+		repo = RepoKey(originURL)
+		slug = git.RepoSlug(originURL)
 	}
 	activeAgent := opts.Agent
 	d.mu.Lock()
@@ -927,22 +953,25 @@ func (d *Dispatcher) runOne(ctx context.Context, opts Options, number int) (res 
 
 	iss, err := d.Gh.View(ctx, number)
 	if err != nil {
-		res.Outcome, res.Err = OutcomeError, fmt.Errorf("#%d: view: %w", number, err)
-		return res
+		return d.failPreLaunch(ctx, opts, number, "", "", "", originURL, fmt.Errorf("#%d: view: %w", number, err))
+	}
+	if strings.EqualFold(iss.State, "CLOSED") {
+		return d.evaluate(ctx, opts, number, repoRoot, prevWf.Worktree, prevWf.LogPath, nil)
 	}
 	if _, err := scenario.EnsureFromIssue(filepath.Dir(d.Store.Path), slug, number, iss.Body); err != nil {
-		res.Outcome, res.Err = OutcomeError, fmt.Errorf("#%d: freeze scenario: %w", number, err)
-		return res
+		return d.failPreLaunch(ctx, opts, number, git.BranchName(number, iss.Title), "", "", originURL, fmt.Errorf("#%d: freeze scenario: %w", number, err))
 	}
 
 	start, err := workflow.Start(ctx, d.Git, d.Store, workflow.StartOptions{
 		Issue: iss, Mode: state.ModeImplement, Worktree: "auto", WorkDir: opts.WorkDir, StoreLock: &d.mu,
 	})
 	if err != nil {
-		res.Outcome, res.Err = OutcomeError, err
-		return res
+		return d.failPreLaunch(ctx, opts, number, git.BranchName(number, iss.Title), "", "", originURL, err)
 	}
 	res.Worktree = start.Worktree
+	if hadPrev && prevWf.Status == state.StatusCompleted {
+		hadPrev = false
+	}
 
 	prompt := d.buildPromptForRun(ctx, iss, prevWf, hadPrev, start.Worktree, start.Branch)
 	if opts.LogDir != "" {
@@ -966,23 +995,20 @@ func (d *Dispatcher) runOne(ctx context.Context, opts Options, number int) (res 
 		activeAgent = curAgent
 		argv, err := agent.HeadlessArgv(curAgent, prompt)
 		if err != nil {
-			res.Outcome, res.Err = OutcomeError, fmt.Errorf("#%d: %w", number, err)
-			return res
+			return d.failPreLaunch(ctx, opts, number, start.Branch, start.Worktree, "", originURL, fmt.Errorf("#%d: %w", number, err))
 		}
 		logPath = filepath.Join(opts.LogDir, fmt.Sprintf("issue-%d-%s.log", number, time.Now().UTC().Format("20060102T150405Z")))
 		res.LogPath = logPath
 
 		proc, err := launcher.Start(ctx, start.Worktree, argv, logPath)
 		if err != nil {
-			res.Outcome, res.Err = OutcomeError, fmt.Errorf("#%d: launch %s: %w", number, curAgent, err)
-			return res
+			return d.failPreLaunch(ctx, opts, number, start.Branch, start.Worktree, logPath, originURL, fmt.Errorf("#%d: launch %s: %w", number, curAgent, err))
 		}
 		if err := d.update(number, func(w *state.Workflow) {
 			w.Agent, w.PID, w.LogPath = curAgent, proc.Pid(), logPath
 			w.StartedAt = time.Now()
 		}); err != nil {
-			res.Outcome, res.Err = OutcomeError, err
-			return res
+			return d.failPreLaunch(ctx, opts, number, start.Branch, start.Worktree, logPath, originURL, err)
 		}
 
 		waitErr = proc.Wait()
@@ -991,10 +1017,10 @@ func (d *Dispatcher) runOne(ctx context.Context, opts Options, number int) (res 
 		}
 		if idx+1 < len(agents) && waitErr != nil {
 			tail := logtail.Tail(logPath, BlockedLogLines, BlockedLogBytes)
-			if IsQuotaError(waitErr, tail) {
+			if IsFailoverError(waitErr, tail) {
 				if d.Out != nil {
 					d.outMu.Lock()
-					fmt.Fprintf(d.Out, "#%d: %s hit quota/rate limit, failing over to %s\n", number, curAgent, agents[idx+1])
+					fmt.Fprintf(d.Out, "#%d: %s hit quota/auth error, failing over to %s\n", number, curAgent, agents[idx+1])
 					d.outMu.Unlock()
 				}
 				continue
@@ -1004,6 +1030,65 @@ func (d *Dispatcher) runOne(ctx context.Context, opts Options, number int) (res 
 	}
 	opts.Agent = activeAgent
 	return d.evaluate(ctx, opts, number, start.RepoRoot, start.Worktree, logPath, waitErr)
+}
+
+func (d *Dispatcher) failPreLaunch(ctx context.Context, opts Options, number int, branch, worktree, logPath, origin string, err error) Result {
+	res := Result{Issue: number, Worktree: worktree, LogPath: logPath, Err: err}
+	if ctx.Err() != nil {
+		res.Outcome = OutcomeError
+		return res
+	}
+	cause := err.Error()
+	var attempts int
+	d.mu.Lock()
+	w, ok, gerr := d.Store.Get(number, "")
+	if gerr != nil {
+		d.mu.Unlock()
+		res.Outcome, res.Err = OutcomeError, gerr
+		return res
+	}
+	if !ok {
+		repo := origin
+		if repo == "" {
+			repo = "local"
+		}
+		w = state.Workflow{
+			Repository: repo,
+			Issue:      number,
+			Mode:       state.ModeImplement,
+			Branch:     branch,
+			Worktree:   worktree,
+			Status:     state.StatusInProgress,
+			Agent:      opts.Agent,
+		}
+	}
+	w.Attempts++
+	w.ConflictPending = false
+	w.PID = 0
+	w.LastError = cause
+	if logPath != "" {
+		w.LogPath = logPath
+	}
+	attempts = w.Attempts
+	uerr := d.Store.Upsert(w)
+	d.mu.Unlock()
+	if uerr != nil {
+		res.Outcome, res.Err = OutcomeError, uerr
+		return res
+	}
+	res.Attempts = attempts
+	if attempts < opts.MaxAttempts {
+		res.Outcome = OutcomeError
+		res.FailureReason = classifyDispatchFailure(string(res.Outcome), err, cause, logPath)
+		return res
+	}
+	if berr := d.block(ctx, opts, number, attempts, cause, logPath, worktree); berr != nil {
+		res.Outcome, res.Err = OutcomeError, berr
+		return res
+	}
+	res.Outcome = OutcomeBlocked
+	res.FailureReason = classifyDispatchFailure(string(res.Outcome), err, cause, logPath)
+	return res
 }
 
 // recordRun appends one ledger line for a finished run (issue #274). The
@@ -1189,6 +1274,9 @@ func classifyDispatchFailure(outcome string, waitErr error, cause, logPath strin
 	if IsQuotaError(waitErr, tail) {
 		return ledger.FailureRateLimit
 	}
+	if IsAuthError(waitErr, tail) {
+		return ledger.FailureAuthError
+	}
 	return ledger.ClassifyFailure(outcome, cause)
 }
 
@@ -1277,26 +1365,40 @@ func (d *Dispatcher) Stop(ctx context.Context, number int) error {
 	if err != nil {
 		return fmt.Errorf("stop: %w", err)
 	}
-	if !ok || RepoKey(w.Repository) != key || w.PID <= 0 {
+	stateDir := filepath.Dir(d.Store.Path)
+	_, statErr := os.Stat(landing.Path(stateDir, number))
+	hasLanding := statErr == nil
+	repoMatch := ok && RepoKey(w.Repository) == key
+	hasRunningAgent := repoMatch && w.PID > 0
+	if !hasRunningAgent && !hasLanding {
 		return fmt.Errorf("stop: no running agent for #%d", number)
 	}
-	kill := d.Kill
-	if kill == nil {
-		kill = watchdog.KillProcessGroup
+	if hasRunningAgent {
+		kill := d.Kill
+		if kill == nil {
+			kill = watchdog.KillProcessGroup
+		}
+		if err := kill(w.PID); err != nil {
+			return fmt.Errorf("stop: kill agent for #%d: %w", number, err)
+		}
 	}
-	if err := kill(w.PID); err != nil {
-		return fmt.Errorf("stop: kill agent for #%d: %w", number, err)
-	}
-	if w.Worktree != "" {
+	if repoMatch && w.Worktree != "" {
 		if err := d.Git.WorktreeRemove(repoRoot, w.Worktree, true); err != nil {
 			return fmt.Errorf("stop: remove worktree for #%d: %w", number, err)
+		}
+	}
+	if hasLanding {
+		if err := landing.Clear(stateDir, number); err != nil {
+			return fmt.Errorf("stop: clear landing for #%d: %w", number, err)
 		}
 	}
 	if err := d.Gh.IssueComment(ctx, number, "Interrupted by user (`lead stop`); the issue stays ready for redispatch."); err != nil {
 		return fmt.Errorf("stop: comment on #%d: %w", number, err)
 	}
-	if _, err := d.Store.Delete(number, ""); err != nil {
-		return fmt.Errorf("stop: delete state for #%d: %w", number, err)
+	if repoMatch {
+		if _, err := d.Store.Delete(number, ""); err != nil {
+			return fmt.Errorf("stop: delete state for #%d: %w", number, err)
+		}
 	}
 	return nil
 }

@@ -148,3 +148,48 @@ func TestSettings_NotificationsInitialOff(t *testing.T) {
 		t.Error("NotifyDisabled option did not switch notifications off")
 	}
 }
+
+func TestSettings_CursorWrapsAllFourItemsUpAndDown(t *testing.T) {
+	_, _, m := newFixture(t)
+	newM, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{','}})
+	m = newM.(Model)
+	if m.settingsCursor != 0 {
+		t.Fatalf("initial settingsCursor = %d, want 0", m.settingsCursor)
+	}
+
+	// Up from 0 must wrap to 3, then 2, 1, 0.
+	wantUp := []int{3, 2, 1, 0}
+	for _, want := range wantUp {
+		newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+		m = newM.(Model)
+		if m.settingsCursor != want {
+			t.Fatalf("KeyUp cursor = %d, want %d", m.settingsCursor, want)
+		}
+	}
+
+	// 'k' from 0 must also wrap to 3, then 2, 1, 0.
+	for _, want := range wantUp {
+		newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+		m = newM.(Model)
+		if m.settingsCursor != want {
+			t.Fatalf("'k' cursor = %d, want %d", m.settingsCursor, want)
+		}
+	}
+
+	// Down / 'j' must visit 1, 2, 3, 0.
+	wantDown := []int{1, 2, 3, 0}
+	for _, want := range wantDown {
+		newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		m = newM.(Model)
+		if m.settingsCursor != want {
+			t.Fatalf("KeyDown cursor = %d, want %d", m.settingsCursor, want)
+		}
+	}
+	for _, want := range wantDown {
+		newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		m = newM.(Model)
+		if m.settingsCursor != want {
+			t.Fatalf("'j' cursor = %d, want %d", m.settingsCursor, want)
+		}
+	}
+}

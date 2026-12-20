@@ -276,3 +276,62 @@ func TestStart_FallsBackToHeadWhenFetchFails(t *testing.T) {
 		t.Errorf("startPoints = %v, want fallback empty startPoint [branch:]", g.startPoints)
 	}
 }
+
+func TestStart_ReinitializesStaleCompletedForOpenIssue(t *testing.T) {
+	g := newMockGit(t)
+	store := &state.Store{Path: filepath.Join(t.TempDir(), "workflows.json")}
+	if err := store.Upsert(state.Workflow{
+		Repository: "kuwa72/lead-cli",
+		Issue:      80,
+		Mode:       state.ModeImplement,
+		Branch:     "issue/80-reopened",
+		Status:     state.StatusCompleted,
+		Attempts:   2,
+		LastError:  "stale error",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Start(context.Background(), g, store, StartOptions{
+		Issue:    ports.Issue{Number: 80, Title: "reopened", State: "OPEN", Labels: []string{"ready"}},
+		WorkDir:  g.root,
+		Worktree: "auto",
+	})
+	if err != nil {
+		t.Fatalf("Start on stale completed open issue: %v", err)
+	}
+	if res.Status != state.StatusInProgress {
+		t.Errorf("res.Status = %s, want %s", res.Status, state.StatusInProgress)
+	}
+	saved, ok, err := store.Get(80, "")
+	if err != nil || !ok {
+		t.Fatalf("store.Get(80): ok=%v err=%v", ok, err)
+	}
+	if saved.Status != state.StatusInProgress {
+		t.Errorf("saved.Status = %s, want %s", saved.Status, state.StatusInProgress)
+	}
+	if saved.Attempts != 0 || saved.LastError != "" {
+		t.Errorf("saved stale fields not cleared: attempts=%d lastError=%q", saved.Attempts, saved.LastError)
+	}
+}
+
+func TestStart_RejectsCompletedForClosedIssue(t *testing.T) {
+	g := newMockGit(t)
+	store := &state.Store{Path: filepath.Join(t.TempDir(), "workflows.json")}
+	if err := store.Upsert(state.Workflow{
+		Repository: "kuwa72/lead-cli",
+		Issue:      81,
+		Mode:       state.ModeImplement,
+		Branch:     "issue/81-closed",
+		Status:     state.StatusCompleted,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Start(context.Background(), g, store, StartOptions{
+		Issue:   ports.Issue{Number: 81, Title: "closed", State: "CLOSED"},
+		WorkDir: g.root,
+	}); err == nil {
+		t.Fatal("Start on completed closed issue = nil, want error")
+	}
+}
