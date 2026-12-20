@@ -71,9 +71,24 @@ Issue一覧から2段階の選択（Issue選定→エージェント選定）を
 - **シナリオ汚染検知 (`lead scenario`)**:
   - シナリオ実行前後の worktree 状態を比較し、`.lead-scenario` 以外へのファイル変更・作成・削除があれば `ErrWorktreePolluted` として fail-closed で失敗させる。
 - **Failure Taxonomy・統計・証跡サマリ**:
-  - `runs.jsonl` に構造化された失敗理由（`ci_fail`, `review_needs_work`, `scenario_fail`, `scenario_error`, `merge_conflict`, `stall_timeout`, `thrashing_loop`, `rate_limit`, `guardrail`, `agent_error`, `postmerge_revert`）と JSONL ログ解析によるトークン数・コスト・ツール呼び出し回数を記録する。
+  - `runs.jsonl` に構造化された失敗理由（`ci_fail`, `review_needs_work`, `scenario_fail`, `scenario_error`, `merge_conflict`, `stall_timeout`, `thrashing_loop`, `rate_limit`, `auth_error`, `guardrail`, `verify_fail`, `agent_error`, `postmerge_revert`）と JSONL ログ解析によるトークン数・コスト・ツール呼び出し回数を記録する。
   - `lead stats` で `FirstPassRate` やエージェント別・失敗理由別の集計を算出し、`--suggest` で再発傾向に基づくハーネス改善提案を出力する。
   - Inbox の Inspector 先頭には `Evidence & Status` サマリ（レビュー判定・シナリオ結果・Blocker 数・失敗理由・ログ活動要約）を表示する。
+
+### 3.6 安全性・信頼境界・PR 前検証・Failure Memory（#346〜#349）
+- **`OutcomeError` 保護・認証エラーフォールバック・`lead doctor` 拡張（#346）**:
+  - `dispatch` の起動前エラー（`failPreLaunch`）でも `w.Attempts` を加算し、`MaxAttempts` 到達時に `blocked` へ遷移させて無限エラー再試行ループを防止する。
+  - クォータ/レート制限に加え、認証エラー（`401`・OAuth 期限切れ等）を `IsAuthError` / `IsFailoverError` で検知し、`agents.fallbacks` へ自動フォールバック（記録時は `auth_error`）する。
+  - `lead doctor` は `inbox-config.json` の構文・設定エージェントの PATH 存在・`locks/` の孤立ロック・`landing/` の滞留ファイルを診断する。
+- **リスク階層化マージゲート・シナリオ環境リトライ（#347）**:
+  - `lead finish` は自動マージ前に高リスクパス（`DefaultHighRiskPaths` + `.lead.json` `high_risk_paths`）、テスト改ざん兆候（`TamperingSignals`）、Blast Radius 上限（既定 30 ファイル / 2000 行）を検査し、該当時は `--override-guardrail` を要求して人間確認へ格下げする。シナリオ未設定（`0/0`）でも `VERDICT: needs-work` かつ Blocker ありなら停止する。
+  - `lead scenario` は `LEAD_SCENARIO_TIMEOUT` によるタイムアウト制御と、一時的な起動/タイムアウトエラーに対する 1 回の自動リトライ（`DefaultMaxInfraRetries = 1`）を備える。
+- **役割別 Read-Only 実行 & JSONL 構造化出力（#348）**:
+  - `lead say` / `lead review` は `agent.ReadOnlyArgv` により各 CLI の Read-Only / Plan モードで実行され、`HeadlessArgv` / `ReadOnlyArgv` の JSONL 出力から `logtail.ExtractAssistantText` で最終応答を抽出し、トークン数・コスト集計にも活用する。
+- **`.lead.json` Base-Branch 信頼境界・PR 前ローカル検証・Failure Memory（#349）**:
+  - `internal/repoconfig` は `.lead.json` を `origin/<base>`（リモート未設定時のみ `<base>` → `HEAD`）の git オブジェクトから読み込み、作業ツリーや未マージ PR ブランチの改変を遮断する。`.lead.json` 自体も `ProtectedPaths` で保護し、`parallel` は `EffectiveParallel(global, repo)` で上限制約、`agents` は既知エージェントのみ許可する。
+  - `dispatch.evaluate` は `verify_cmd` 設定時に `lead land` 投入前に worktree 内で検証を実行し、失敗時は失敗ログ末尾（最大 1.5 KiB）を注入して最大 2 回（`DefaultMaxVerifyAttempts = 2`、2-round Inner Cap）修復リトライした後に `blocked` 化・`verify_fail` 記録する。
+  - `dispatch.buildPromptForRun` は `runs.jsonl` がある場合、`ledger.TopPitfalls` で対象リポジトリの頻出失敗（2 回以上・最大 3 件）を抽出し、`## Known Repo Pitfalls` として初回プロンプトに軽量注入する。
 
 ---
 
@@ -87,14 +102,14 @@ Issue一覧から2段階の選択（Issue選定→エージェント選定）を
 
 ### 4.1 エージェント起動モード仕様 (`--agent-mode`, Issue #83)
 
-| エージェント | 対話モード (`interactive`) | 自走/一括モード (`batch` / `dangerous`) | 権限・承認スキップ仕様 (実機確認済み) |
-|---|---|---|---|
-| `agy` | `agy -i "<prompt>"` | `agy --dangerously-skip-permissions --print-timeout 24h0m0s -p "<prompt>"` | `--dangerously-skip-permissions`: ツール実行プロンプトを全自動承認。`-p` で非対話実行（プロンプトは `-p` の直後に置く。agy 1.4.7 以降 `-p` は次トークンをプロンプト値として消費するため、間にフラグを挟むと起動に失敗する）。 |
-| `claude` | `claude "<prompt>"` | `claude -p --dangerously-skip-permissions "<prompt>"` | `--dangerously-skip-permissions`: ツール実行プロンプトを自動承認。`-p` で非対話実行。 |
-| `codex` | `codex "<prompt>"` | `codex exec --dangerously-bypass-approvals-and-sandbox "<prompt>"` | `exec`: 非対話実行。`--dangerously-bypass-approvals-and-sandbox`: サンドボックスおよび確認プロンプトをバイパス。 |
-| `gemini` | `gemini "<prompt>"` | `gemini -y "<prompt>"` | `-y` (`--yolo`): 全てのアクションを自動承認。 |
-| `opencode` | `opencode --prompt "<prompt>"` | `opencode run --auto "<prompt>"` | `--prompt`: 対話モードの初期プロンプト。`run --auto`: 自動承認で非対話実行。 |
-| `devin` | `devin -- "<prompt>"` | `devin --permission-mode dangerous -p "<prompt>"` | 対話モードは `--` でプロンプトを区切る（未指定時はパス/サブコマンド扱い）。`--permission-mode dangerous -p`: 全ツール自動承認で非対話実行。 |
+| エージェント | 対話モード (`interactive`) | 自走/一括モード (`batch` / `dangerous`) | Read-Only モード (`ReadOnlyArgv`, `say` / `review`) | 権限・承認スキップ仕様 (実機確認済み) |
+|---|---|---|---|---|
+| `agy` | `agy -i "<prompt>"` | `agy --dangerously-skip-permissions --print-timeout 24h0m0s --output-format stream-json -p "<prompt>"` | `agy --mode plan --print-timeout 24h0m0s --output-format stream-json -p "<prompt>"` | `--dangerously-skip-permissions`: 全自動承認。`--mode plan`: Read-Only 計画モード。`-p` 直後にプロンプトを置く。 |
+| `claude` | `claude "<prompt>"` | `claude -p --dangerously-skip-permissions --output-format stream-json --verbose "<prompt>"` | `claude -p --permission-mode plan --output-format stream-json --verbose "<prompt>"` | `--dangerously-skip-permissions`: 全自動承認。`--permission-mode plan`: Read-Only 計画モード。`--output-format stream-json` で JSONL 出力。 |
+| `codex` | `codex "<prompt>"` | `codex exec --dangerously-bypass-approvals-and-sandbox --json "<prompt>"` | `codex exec --sandbox read-only --json "<prompt>"` | `exec`: 非対話実行。`--sandbox read-only`: 読み取り専用サンドボックス。`--json` で JSONL 出力。 |
+| `gemini` | `gemini "<prompt>"` | `gemini -y -o stream-json -p "<prompt>"` | `gemini --approval-mode plan -o stream-json -p "<prompt>"` | `-y`: 全自動承認。`--approval-mode plan`: 読み取り専用モード。`-o stream-json` で JSONL 出力。 |
+| `opencode` | `opencode --prompt "<prompt>"` | `opencode run --auto --format json "<prompt>"` | `opencode run --agent plan --auto --format json "<prompt>"` | `run --auto`: 非対話自動承認。`--agent plan`: 組み込み plan エージェント。`--format json` で JSONL 出力。 |
+| `devin` | `devin -- "<prompt>"` | `devin --permission-mode dangerous -p "<prompt>"` | `devin --permission-mode normal -p "<prompt>"` | 対話モードは `--` でプロンプトを区切る。`--permission-mode dangerous`（実装）/ `normal`（読み取り中心の分析）。 |
 
 ---
 

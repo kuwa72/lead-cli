@@ -29,6 +29,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kuwa72/lead-cli/internal/adapters/agent"
 	"github.com/kuwa72/lead-cli/internal/adapters/git"
@@ -49,6 +50,7 @@ const (
 	DefaultParallel            = 2
 	DefaultMaxAttempts         = 3
 	DefaultMaxConflictAttempts = 2
+	DefaultMaxVerifyAttempts   = 2
 	DefaultReadyLabel          = "ready"
 	DefaultBlockedLabel        = "blocked"
 	// DefaultStuckAfter treats an agent with no log output this long as
@@ -70,7 +72,16 @@ type Options struct {
 	BlockedLabel        string
 	MaxAttempts         int
 	MaxConflictAttempts int
-	LogDir              string // agent stdout/stderr files; required
+	// VerifyCmd runs inside the worktree after the agent stops and before Land
+	// (issue #349). Empty disables local pre-PR verification.
+	VerifyCmd string
+	// MaxVerifyAttempts caps verification repair retries before blocking
+	// (2-round Inner Cap). Zero defaults to DefaultMaxVerifyAttempts.
+	MaxVerifyAttempts int
+	// VerifyRunner overrides how VerifyCmd runs (tests inject fakes).
+	// Nil executes `sh -c <cmd>` inside workDir.
+	VerifyRunner func(ctx context.Context, workDir, cmd string) (string, error)
+	LogDir       string // agent stdout/stderr files; required
 	WorkDir        string // repository context for workflow.Start; required
 	// StuckAfter treats a running agent with no log output this long as
 	// failed (issue #186). Zero means DefaultStuckAfter; negative
@@ -94,6 +105,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.MaxConflictAttempts <= 0 {
 		o.MaxConflictAttempts = DefaultMaxConflictAttempts
+	}
+	if o.MaxVerifyAttempts <= 0 {
+		o.MaxVerifyAttempts = DefaultMaxVerifyAttempts
 	}
 	if o.ReadyLabel == "" {
 		o.ReadyLabel = DefaultReadyLabel
@@ -1134,6 +1148,47 @@ func (d *Dispatcher) evaluate(ctx context.Context, opts Options, number int, rep
 	res := Result{Issue: number, Worktree: worktree, LogPath: logPath}
 
 	after, viewErr := d.Gh.View(ctx, number)
+	if viewErr == nil && !strings.EqualFold(after.State, "CLOSED") && waitErr == nil && opts.VerifyCmd != "" && dirExists(worktree) {
+		runner := opts.VerifyRunner
+		if runner == nil {
+			runner = defaultVerifyRunner
+		}
+		vout, verr := runner(ctx, worktree, opts.VerifyCmd)
+		if verr != nil {
+			cause := formatVerifyFailure(opts.VerifyCmd, verr, vout)
+			res.Err = fmt.Errorf("#%d: %s", number, cause)
+			res.FailureReason = ledger.FailureVerifyFail
+			var verifyAttempts int
+			if uerr := d.update(number, func(w *state.Workflow) {
+				w.VerifyAttempts++
+				w.PID = 0
+				w.LastError = cause
+				verifyAttempts = w.VerifyAttempts
+			}); uerr != nil {
+				res.Outcome, res.Err = OutcomeError, uerr
+				return res
+			}
+			res.Attempts = verifyAttempts
+			maxVerify := opts.MaxVerifyAttempts
+			if maxVerify <= 0 {
+				maxVerify = DefaultMaxVerifyAttempts
+			}
+			if verifyAttempts < maxVerify {
+				res.Outcome = OutcomeRetry
+				return res
+			}
+			if berr := d.block(ctx, opts, number, verifyAttempts, cause, logPath, worktree); berr != nil {
+				res.Outcome, res.Err = OutcomeError, berr
+				return res
+			}
+			res.Outcome = OutcomeBlocked
+			return res
+		}
+		_ = d.update(number, func(w *state.Workflow) {
+			w.VerifyAttempts = 0
+		})
+	}
+
 	landCause := ""
 	ranLand := false
 	if viewErr == nil && !strings.EqualFold(after.State, "CLOSED") && d.Land != nil && waitErr == nil {
@@ -1327,6 +1382,7 @@ func (d *Dispatcher) reopenIfReadiedOnGitHub(ctx context.Context, number int, op
 		w.Attempts = 0
 		w.ConflictAttempts = 0
 		w.ConflictPending = false
+		w.VerifyAttempts = 0
 		w.LastError = ""
 		w.PID = 0
 	})
@@ -1478,13 +1534,58 @@ AGENTS.md、.claude/、.devin/ などプロジェクト規約ファイルは、�
 }
 
 const (
-	maxHandoffErrorChars     = 1000
+	maxVerifyErrorBytes      = 1536
+	maxHandoffErrorChars     = 1600
 	maxLogSummaryChars       = 1200
 	maxPRCommentChars        = 1000
 	maxPRCommentsTotalChars  = 3000
 	maxDiffStatChars         = 1500
 	maxHandoffCommentsCount  = 5
 )
+
+func dirExists(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
+func defaultVerifyRunner(ctx context.Context, workDir, cmd string) (string, error) {
+	c := exec.CommandContext(ctx, "sh", "-c", cmd)
+	c.Dir = workDir
+	out, err := c.CombinedOutput()
+	return string(out), err
+}
+
+func formatVerifyFailure(cmd string, err error, output string) string {
+	prefix := fmt.Sprintf("verify_cmd (%s) failed: %v", cmd, err)
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" {
+		return tailUTF8Bytes(prefix, maxVerifyErrorBytes)
+	}
+	msg := prefix + "\n" + trimmed
+	if len(msg) <= maxVerifyErrorBytes {
+		return msg
+	}
+	const sep = "\n...(truncated)\n"
+	budget := maxVerifyErrorBytes - len(prefix) - len(sep)
+	if budget <= 0 {
+		return tailUTF8Bytes(msg, maxVerifyErrorBytes)
+	}
+	return prefix + sep + tailUTF8Bytes(trimmed, budget)
+}
+
+func tailUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
 
 // buildPromptForRun appends structured handoff context (previous failure cause,
 // log error summary, PR review comments, git diff --stat, and issue comments)
@@ -1495,6 +1596,9 @@ func (d *Dispatcher) buildPromptForRun(ctx context.Context, iss ports.Issue, pre
 		return d.buildConflictPrompt(ctx, iss, prev)
 	}
 	base := BuildPrompt(iss)
+	if pitfalls := d.knownRepoPitfallsSection(prev, startWorktree); pitfalls != "" {
+		base += pitfalls
+	}
 
 	worktree := prev.Worktree
 	if worktree == "" {
@@ -1563,6 +1667,40 @@ func (d *Dispatcher) buildPromptForRun(ctx context.Context, iss ports.Issue, pre
 		}
 	}
 	return base + fb.String()
+}
+
+func (d *Dispatcher) knownRepoPitfallsSection(prev state.Workflow, startWorktree string) string {
+	if d.Opts.LedgerPath == "" {
+		return ""
+	}
+	recs, err := ledger.Read(d.Opts.LedgerPath)
+	if err != nil || len(recs) == 0 {
+		return ""
+	}
+	repo := ""
+	if prev.Repository != "" {
+		repo = RepoKey(prev.Repository)
+	} else if d.Git != nil {
+		for _, dir := range []string{startWorktree, d.Opts.WorkDir} {
+			if dir == "" {
+				continue
+			}
+			if root, rerr := d.Git.RepoRoot(dir); rerr == nil && root != "" {
+				repo = RepoKey(d.Git.OriginURL(root))
+				break
+			}
+		}
+	}
+	pitfalls := ledger.TopPitfalls(ledger.ForRepo(recs, repo), 3)
+	if len(pitfalls) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n## Known Repo Pitfalls\n")
+	for _, p := range pitfalls {
+		b.WriteString("- " + p + "\n")
+	}
+	return b.String()
 }
 
 func (d *Dispatcher) lookupOpenPR(ctx context.Context, prev state.Workflow, branch string) int {

@@ -1325,3 +1325,77 @@ func TestRun_OverrideGuardrailBypassesRiskTieredGates(t *testing.T) {
 	}
 }
 
+func TestRun_LeadJSONModificationRequiresOverrideGuardrail(t *testing.T) {
+	path := t.TempDir() + "/wf.json"
+	seedWithPR(t, path, state.Workflow{})
+	fake := baseFake()
+	fake.Files = []string{".lead.json"}
+
+	res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+		Merge: true, Timeout: time.Minute, Sleep: noSleep,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Merged || len(fake.MergeCalls) != 0 {
+		t.Fatalf("merged .lead.json change without --override-guardrail: res=%+v", res)
+	}
+	if len(res.Guarded) != 1 || res.Guarded[0] != ".lead.json" {
+		t.Errorf("Guarded = %v, want [.lead.json]", res.Guarded)
+	}
+	if len(fake.Comments) != 1 || !strings.Contains(fake.Comments[0].Body, ".lead.json") {
+		t.Errorf("pause comments = %+v, want .lead.json explanation", fake.Comments)
+	}
+
+	res2, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+		Merge: true, OverrideGuardrail: true, Close: true, Timeout: time.Minute, Sleep: noSleep,
+	})
+	if err != nil || !res2.Merged {
+		t.Fatalf("Run with OverrideGuardrail = %+v, %v; want merged", res2, err)
+	}
+}
+
+func TestRun_ExtraProtectedAndHighRiskPaths(t *testing.T) {
+	t.Run("extra ProtectedPaths guards PR", func(t *testing.T) {
+		path := t.TempDir() + "/wf.json"
+		seedWithPR(t, path, state.Workflow{})
+		fake := baseFake()
+		fake.Files = []string{"infra/cluster.yaml"}
+
+		res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+			Merge: true, Timeout: time.Minute, Sleep: noSleep,
+			ProtectedPaths: []string{"infra/"},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Merged || len(fake.MergeCalls) != 0 {
+			t.Fatalf("merged PR touching extra protected path: res=%+v", res)
+		}
+		if len(res.Guarded) != 1 || res.Guarded[0] != "infra/cluster.yaml" {
+			t.Errorf("Guarded = %v, want [infra/cluster.yaml]", res.Guarded)
+		}
+	})
+
+	t.Run("extra HighRiskPaths pauses auto-merge", func(t *testing.T) {
+		path := t.TempDir() + "/wf.json"
+		seedWithPR(t, path, state.Workflow{})
+		fake := baseFake()
+		fake.Files = []string{"billing/checkout.go"}
+
+		res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+			Merge: true, Timeout: time.Minute, Sleep: noSleep,
+			HighRiskPaths: []string{"billing/*"},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Merged || len(fake.MergeCalls) != 0 {
+			t.Fatalf("auto-merged PR touching extra high-risk path: res=%+v", res)
+		}
+		if len(fake.Comments) != 1 || !strings.Contains(fake.Comments[0].Body, "billing/checkout.go") {
+			t.Errorf("pause comments = %+v, want billing/checkout.go explanation", fake.Comments)
+		}
+	})
+}
+

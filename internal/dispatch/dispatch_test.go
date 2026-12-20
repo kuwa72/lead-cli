@@ -2558,6 +2558,223 @@ func TestStop_WithLandingAndZeroPIDClearsLanding(t *testing.T) {
 	}
 }
 
+func TestOnce_VerifyCmdFailsThenRetriesAndLands(t *testing.T) {
+	d, gh, _, l := newFixture(t, 7)
+	d.Opts.VerifyCmd = "go test ./..."
+	d.Opts.LedgerPath = filepath.Join(t.TempDir(), "runs.jsonl")
+	gh.PRByBranch = map[string]int{"issue/7-dispatch-me": 9}
+
+	verifyCalls := 0
+	longPrefix := strings.Repeat("noise line before failure\n", 120)
+	d.Opts.VerifyRunner = func(ctx context.Context, workDir, cmd string) (string, error) {
+		verifyCalls++
+		if cmd != "go test ./..." {
+			t.Fatalf("verify cmd = %q, want 'go test ./...'", cmd)
+		}
+		if verifyCalls == 1 {
+			return longPrefix + "FAIL: TAIL_ASSERTION_FAIL in pkg_test.go\n", errors.New("exit status 1")
+		}
+		return "ok\n", nil
+	}
+
+	landCalls := 0
+	d.Land = func(_ context.Context, issue, pr int) error {
+		landCalls++
+		iss := gh.Issues[issue]
+		iss.State = "CLOSED"
+		gh.Issues[issue] = iss
+		return nil
+	}
+
+	rep1, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #1: %v", err)
+	}
+	if len(rep1.Results) != 1 || rep1.Results[0].Outcome != OutcomeRetry {
+		t.Fatalf("Once #1 results = %+v, want OutcomeRetry", rep1.Results)
+	}
+	if rep1.Results[0].FailureReason != ledger.FailureVerifyFail {
+		t.Errorf("Once #1 FailureReason = %q, want %q", rep1.Results[0].FailureReason, ledger.FailureVerifyFail)
+	}
+	if landCalls != 0 {
+		t.Fatalf("Land called %d times on verify failure, want 0", landCalls)
+	}
+	w, ok, err := d.Store.Get(7, "")
+	if err != nil || !ok {
+		t.Fatalf("Store.Get(7): ok=%v err=%v", ok, err)
+	}
+	if w.VerifyAttempts != 1 {
+		t.Errorf("VerifyAttempts = %d, want 1", w.VerifyAttempts)
+	}
+	if !strings.Contains(w.LastError, "TAIL_ASSERTION_FAIL") {
+		t.Errorf("LastError missing failure log tail: %q", w.LastError)
+	}
+	if len(w.LastError) > 1600 {
+		t.Errorf("LastError length = %d, want capped around 1.5KiB", len(w.LastError))
+	}
+
+	rep2, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #2: %v", err)
+	}
+	if len(rep2.Results) != 1 || rep2.Results[0].Outcome != OutcomeCompleted {
+		t.Fatalf("Once #2 results = %+v, want OutcomeCompleted", rep2.Results)
+	}
+	if landCalls != 1 {
+		t.Errorf("Land calls = %d, want 1 after verify pass", landCalls)
+	}
+	if len(l.Calls) != 2 {
+		t.Fatalf("launch calls = %d, want 2", len(l.Calls))
+	}
+	retryPrompt := strings.Join(l.Calls[1].Argv, " ")
+	if !strings.Contains(retryPrompt, "TAIL_ASSERTION_FAIL") {
+		t.Errorf("retry prompt missing verify failure log tail:\n%s", retryPrompt)
+	}
+
+	recs, err := ledger.Read(d.Opts.LedgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 || recs[0].FailureReason != ledger.FailureVerifyFail || recs[1].Outcome != ledger.OutcomeCompleted {
+		t.Errorf("ledger records = %+v", recs)
+	}
+}
+
+func TestOnce_VerifyCmdBlocksAfterTwoConsecutiveFailures(t *testing.T) {
+	d, gh, _, _ := newFixture(t, 7)
+	d.Opts.VerifyCmd = "make check"
+	d.Opts.LedgerPath = filepath.Join(t.TempDir(), "runs.jsonl")
+	gh.PRByBranch = map[string]int{"issue/7-dispatch-me": 9}
+
+	d.Opts.VerifyRunner = func(ctx context.Context, workDir, cmd string) (string, error) {
+		return "lint error: unused var", errors.New("exit status 2")
+	}
+	landCalls := 0
+	d.Land = func(_ context.Context, issue, pr int) error {
+		landCalls++
+		return nil
+	}
+
+	rep1, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #1: %v", err)
+	}
+	if rep1.Results[0].Outcome != OutcomeRetry {
+		t.Fatalf("Once #1 outcome = %v, want OutcomeRetry", rep1.Results[0].Outcome)
+	}
+
+	rep2, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #2: %v", err)
+	}
+	if rep2.Results[0].Outcome != OutcomeBlocked {
+		t.Fatalf("Once #2 outcome = %v, want OutcomeBlocked after %d verify failures", rep2.Results[0].Outcome, DefaultMaxVerifyAttempts)
+	}
+	if rep2.Results[0].FailureReason != ledger.FailureVerifyFail {
+		t.Errorf("Once #2 FailureReason = %q, want %q", rep2.Results[0].FailureReason, ledger.FailureVerifyFail)
+	}
+	if landCalls != 0 {
+		t.Errorf("Land called %d times, want 0", landCalls)
+	}
+	if len(gh.Comments) == 0 || !strings.Contains(gh.Comments[len(gh.Comments)-1].Body, "make check") {
+		t.Errorf("blocked comment missing verify failure detail: %+v", gh.Comments)
+	}
+	recs, err := ledger.Read(d.Opts.LedgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 || recs[1].Outcome != ledger.OutcomeBlocked || recs[1].FailureReason != ledger.FailureVerifyFail {
+		t.Errorf("ledger records = %+v, want blocked verify_fail", recs)
+	}
+}
+
+func TestOnce_VerifyCmdDefaultRunnerExecutesInWorktree(t *testing.T) {
+	d, gh, _, l := newFixture(t, 7)
+	d.Opts.VerifyCmd = "test -f verified.ok"
+	gh.PRByBranch = map[string]int{"issue/7-dispatch-me": 9}
+
+	attempt := 0
+	l.OnWait = func(c launchCall) error {
+		attempt++
+		if attempt == 2 {
+			return os.WriteFile(filepath.Join(c.Dir, "verified.ok"), []byte("ok\n"), 0o644)
+		}
+		return nil
+	}
+	d.Land = func(_ context.Context, issue, pr int) error {
+		iss := gh.Issues[issue]
+		iss.State = "CLOSED"
+		gh.Issues[issue] = iss
+		return nil
+	}
+
+	rep1, err := d.Once(context.Background())
+	if err != nil || rep1.Results[0].Outcome != OutcomeRetry {
+		t.Fatalf("Once #1 = (%+v, %v), want OutcomeRetry", rep1, err)
+	}
+	rep2, err := d.Once(context.Background())
+	if err != nil || rep2.Results[0].Outcome != OutcomeCompleted {
+		t.Fatalf("Once #2 = (%+v, %v), want OutcomeCompleted", rep2, err)
+	}
+}
+
+func TestBuildPromptForRun_InjectsKnownRepoPitfalls(t *testing.T) {
+	ledgerPath := filepath.Join(t.TempDir(), "runs.jsonl")
+	for _, r := range []ledger.Record{
+		{Repo: "o/r", Issue: 1, Outcome: ledger.OutcomeRetry, FailureReason: ledger.FailureMergeConflict},
+		{Repo: "o/r", Issue: 2, Outcome: ledger.OutcomeRetry, FailureReason: ledger.FailureMergeConflict},
+		{Repo: "o/r", Issue: 3, Outcome: ledger.OutcomeRetry, FailureReason: ledger.FailureVerifyFail},
+		{Repo: "o/r", Issue: 4, Outcome: ledger.OutcomeBlocked, FailureReason: ledger.FailureVerifyFail},
+		{Repo: "o/r", Issue: 5, Outcome: ledger.OutcomeRetry, FailureReason: ledger.FailureCIFail}, // only 1x
+		{Repo: "other/repo", Issue: 6, Outcome: ledger.OutcomeBlocked, FailureReason: ledger.FailureGuardrail},
+		{Repo: "other/repo", Issue: 7, Outcome: ledger.OutcomeBlocked, FailureReason: ledger.FailureGuardrail},
+	} {
+		if err := ledger.Append(ledgerPath, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d, _, _, l := newFixture(t, 7)
+	d.Opts.LedgerPath = ledgerPath
+	l.OnWait = func(c launchCall) error {
+		iss := d.Gh.(*testutil.FakeGhClient).Issues[7]
+		iss.State = "CLOSED"
+		d.Gh.(*testutil.FakeGhClient).Issues[7] = iss
+		return nil
+	}
+
+	rep, err := d.Once(context.Background())
+	if err != nil || rep.Results[0].Outcome != OutcomeCompleted {
+		t.Fatalf("Once = (%+v, %v)", rep, err)
+	}
+	prompt := strings.Join(l.Calls[0].Argv, " ")
+	if !strings.Contains(prompt, "## Known Repo Pitfalls") {
+		t.Fatalf("initial prompt missing ## Known Repo Pitfalls:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "merge_conflict (2x)") || !strings.Contains(prompt, "verify_fail (2x)") {
+		t.Errorf("prompt missing expected repo pitfalls:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "ci_fail") || strings.Contains(prompt, "guardrail") {
+		t.Errorf("prompt should not include 1x or other-repo pitfalls:\n%s", prompt)
+	}
+
+	// Without LedgerPath, Known Repo Pitfalls must not appear.
+	d2, _, _, l2 := newFixture(t, 8)
+	l2.OnWait = func(c launchCall) error {
+		iss := d2.Gh.(*testutil.FakeGhClient).Issues[8]
+		iss.State = "CLOSED"
+		d2.Gh.(*testutil.FakeGhClient).Issues[8] = iss
+		return nil
+	}
+	if _, err := d2.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	prompt2 := strings.Join(l2.Calls[0].Argv, " ")
+	if strings.Contains(prompt2, "## Known Repo Pitfalls") {
+		t.Errorf("prompt without LedgerPath should not inject pitfalls:\n%s", prompt2)
+	}
+}
+
 
 
 

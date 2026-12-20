@@ -185,6 +185,7 @@ func Start(ctx context.Context, g GitRunner, store *state.Store, opts StartOptio
 			w.Attempts = existing.Attempts
 			w.ConflictAttempts = existing.ConflictAttempts
 			w.ConflictPending = existing.ConflictPending
+			w.VerifyAttempts = existing.VerifyAttempts
 			w.LastError = existing.LastError
 			w.PID = existing.PID
 			w.LogPath = existing.LogPath
