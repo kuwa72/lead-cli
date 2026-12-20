@@ -84,6 +84,7 @@ type Workflow struct {
 	Attempts         int    `json:"attempts,omitempty"`
 	ConflictAttempts int    `json:"conflict_attempts,omitempty"`
 	ConflictPending  bool   `json:"conflict_pending,omitempty"`
+	VerifyAttempts   int    `json:"verify_attempts,omitempty"`
 	PID              int    `json:"pid,omitempty"`
 	LogPath   string `json:"log_path,omitempty"`
 	LastError string `json:"last_error,omitempty"`

@@ -119,3 +119,24 @@ func TestHighRiskFiles_DefaultAndExtraPatterns(t *testing.T) {
 		t.Errorf("HighRiskFiles(plain) = %q, want nil", got)
 	}
 }
+
+func TestGuardedFiles_LeadJSONAndExtraProtectedPaths(t *testing.T) {
+	files := []string{
+		"internal/finish/finish.go",
+		".lead.json",
+		"./.lead.json",
+		"deploy/prod.yaml",
+		"Makefile",
+		"secrets/api.key",
+		"docs/Makefile",
+	}
+	wantDefault := []string{".lead.json", "./.lead.json"}
+	if got := GuardedFiles(files); !reflect.DeepEqual(got, wantDefault) {
+		t.Errorf("GuardedFiles(default) = %q, want %q", got, wantDefault)
+	}
+
+	wantExtra := []string{".lead.json", "./.lead.json", "deploy/prod.yaml", "Makefile", "secrets/api.key"}
+	if got := GuardedFiles(files, "deploy/", "Makefile", "secrets/*.key"); !reflect.DeepEqual(got, wantExtra) {
+		t.Errorf("GuardedFiles(extra) = %q, want %q", got, wantExtra)
+	}
+}

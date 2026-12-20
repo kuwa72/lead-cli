@@ -41,6 +41,7 @@ import (
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/projinit"
 	"github.com/kuwa72/lead-cli/internal/prompter"
+	"github.com/kuwa72/lead-cli/internal/repoconfig"
 	"github.com/kuwa72/lead-cli/internal/review"
 	"github.com/kuwa72/lead-cli/internal/scenario"
 	"github.com/kuwa72/lead-cli/internal/server"
@@ -180,6 +181,21 @@ func (d Deps) configuredSpecAgent() string {
 // the shared agent.
 func (d Deps) configuredImplAgent() string {
 	return d.loadInboxConfig().ImplAgent()
+}
+
+func (d Deps) loadRepoConfig(dir string) (repoconfig.Config, bool, error) {
+	if dir == "" {
+		var err error
+		dir, err = d.workDir()
+		if err != nil {
+			return repoconfig.Config{}, false, nil
+		}
+	}
+	base := ""
+	if resolver, ok := d.gitRunner().(interface{ ResolveDefaultBase(string) string }); ok {
+		base = resolver.ResolveDefaultBase(dir)
+	}
+	return repoconfig.LoadFromBase(dir, base)
 }
 
 func (d Deps) workDir() (string, error) {
@@ -967,6 +983,7 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 	configDir := filepath.Dir(deps.stateFile())
 	configFile := filepath.Join(configDir, "inbox-config.json")
 	cfg, cfgErr := inbox.LoadConfig(configFile)
+	repoCfg, _, repoCfgErr := deps.loadRepoConfig(root)
 	stallTimeout, stallErr := cfg.StallTimeoutOr(dispatch.DefaultStuckAfter)
 	maxRuntime, maxErr := cfg.MaxRuntimeOr(dispatch.DefaultMaxRuntime)
 	sayMaxRuntime, sayMaxErr := cfg.MaxRuntimeOr(0)
@@ -982,7 +999,7 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		AgentsPath:   filepath.Join(root, "AGENTS.md"),
 		InRepo:       inRepo,
 		Repo:         repoSlug,
-		Parallel:     parallel,
+		Parallel:     repoconfig.EffectiveParallel(parallel, repoCfg.Parallel),
 		Theme:        os.Getenv("LEAD_THEME"),
 	}
 	opts.Stop = func(ctx context.Context, number int) (string, error) {
@@ -1008,6 +1025,9 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		// agents.spec (else the shared agent) is the spec AI's default;
 		// $LEAD_SPEC_AGENT still wins (issue #231).
 		specAgent := os.Getenv("LEAD_SPEC_AGENT")
+		if specAgent == "" {
+			specAgent = repoCfg.SpecAgent()
+		}
 		if specAgent == "" {
 			specAgent = cfg.SpecAgent()
 		}
@@ -1047,6 +1067,9 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 			progressInterval = -1
 		}
 		specAgent := os.Getenv("LEAD_SPEC_AGENT")
+		if specAgent == "" {
+			specAgent = repoCfg.SpecAgent()
+		}
 		if specAgent == "" {
 			specAgent = cfg.SpecAgent()
 		}
@@ -1090,6 +1113,10 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 			Merge:             true,
 			Close:             true,
 			OverrideGuardrail: overrideGuardrail,
+			ProtectedPaths:    repoCfg.ProtectedPaths,
+			HighRiskPaths:     repoCfg.HighRiskPaths,
+			MaxAutoMergeFiles: repoCfg.MaxDiffFiles,
+			MaxAutoMergeLines: repoCfg.MaxDiffLines,
 			LedgerPath:        ledger.Path(deps.stateFile()),
 			Git:               deps.gitRunner(),
 			WorkDir:           cwd,
@@ -1134,7 +1161,9 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		}
 	}
 
-	if implAgent := cfg.ImplAgent(); implAgent != "" {
+	if implAgent := repoCfg.ImplAgent(); implAgent != "" {
+		opts.Agent = implAgent
+	} else if implAgent := cfg.ImplAgent(); implAgent != "" {
 		opts.Agent = implAgent
 	}
 	if cfg.AgentMode != "" {
@@ -1156,14 +1185,16 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		Out:      io.Discard,
 		Notify:   notifier,
 		Opts: dispatch.Options{
-			Parallel:       parallel,
+			Parallel:       repoconfig.EffectiveParallel(parallel, repoCfg.Parallel),
 			Agent:          opts.Agent,
 			FallbackAgents: cfg.FallbackAgents(),
 			AgentMode:      opts.AgentMode,
+			VerifyCmd:      repoCfg.VerifyCmd,
 			LogDir:         filepath.Join(configDir, "logs"),
 			WorkDir:        cwd,
 			StuckAfter:     stallTimeout,
 			MaxRuntime:     maxRuntime,
+			LedgerPath:     ledger.Path(deps.stateFile()),
 		},
 	}
 	opts.RunningCount = d.RunningCount
@@ -1174,7 +1205,7 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 	// A malformed inbox-config.json must not kill the inbox: fall back to
 	// defaults and surface the problem in the log pane (issue #215).
 	var configWarn strings.Builder
-	for _, e := range []error{cfgErr, stallErr, maxErr, sayMaxErr} {
+	for _, e := range []error{cfgErr, stallErr, maxErr, sayMaxErr, repoCfgErr} {
 		if e != nil {
 			fmt.Fprintln(&configWarn, e)
 		}
@@ -1630,13 +1661,21 @@ func runDispatch(cmd *cobra.Command, deps Deps) error {
 	once, _ := flags.GetBool("once")
 	interval, _ := flags.GetDuration("interval")
 	agentName, _ := flags.GetString("agent")
-	if agentName == "" {
-		agentName = deps.configuredImplAgent()
-	}
 
 	cwd, err := deps.workDir()
 	if err != nil {
 		return fmt.Errorf("dispatch: working directory: %w", err)
+	}
+	repoCfg, _, err := deps.loadRepoConfig(cwd)
+	if err != nil {
+		return fmt.Errorf("dispatch: %w", err)
+	}
+	parallel = repoconfig.EffectiveParallel(parallel, repoCfg.Parallel)
+	if agentName == "" {
+		agentName = repoCfg.ImplAgent()
+	}
+	if agentName == "" {
+		agentName = deps.configuredImplAgent()
 	}
 	// Shared stall-detection settings (issue #215): stall_timeout /
 	// max_runtime in inbox-config.json; unset keys keep the #186 defaults.
@@ -1673,10 +1712,12 @@ func runDispatch(cmd *cobra.Command, deps Deps) error {
 			Parallel:       parallel,
 			Agent:          agentName,
 			FallbackAgents: cfg.FallbackAgents(),
+			VerifyCmd:      repoCfg.VerifyCmd,
 			LogDir:         filepath.Join(filepath.Dir(stateFile), "logs"),
 			WorkDir:        cwd,
 			StuckAfter:     stuckAfter,
 			MaxRuntime:     maxRuntime,
+			LedgerPath:     ledger.Path(stateFile),
 		},
 	}
 	if err := d.Preflight(cmd.Context()); err != nil {
@@ -2466,6 +2507,10 @@ func runFinish(cmd *cobra.Command, deps Deps, raw string) error {
 	if err != nil {
 		return err
 	}
+	repoCfg, _, err := deps.loadRepoConfig(workDir)
+	if err != nil {
+		return err
+	}
 
 	// The post-merge smoke needs a real repository (worktree add); CLI
 	// wiring tests that use a temp dir opt out with LEAD_TEST_SKIP_POSTMERGE.
@@ -2482,6 +2527,10 @@ func runFinish(cmd *cobra.Command, deps Deps, raw string) error {
 		Comment: comment, Outcome: outcome, MergePolicy: policy,
 		LedgerPath:        ledger.Path(deps.stateFile()),
 		OverrideGuardrail: overrideGuardrail,
+		ProtectedPaths:    repoCfg.ProtectedPaths,
+		HighRiskPaths:     repoCfg.HighRiskPaths,
+		MaxAutoMergeFiles: repoCfg.MaxDiffFiles,
+		MaxAutoMergeLines: repoCfg.MaxDiffLines,
 		Git:               deps.gitRunner(), WorkDir: workDir,
 		Timeout: timeout, PollInterval: interval,
 		PostMerge: postMerge,
@@ -2648,9 +2697,6 @@ func runReview(cmd *cobra.Command, deps Deps, raw string) error {
 	if err != nil {
 		return err
 	}
-	if agentName == "" {
-		agentName = cfg.ReviewAgent()
-	}
 	stallTimeout, err := cfg.StallTimeoutOr(dispatch.DefaultStuckAfter)
 	if err != nil {
 		return err
@@ -2663,6 +2709,23 @@ func runReview(cmd *cobra.Command, deps Deps, raw string) error {
 	if err != nil {
 		return err
 	}
+	repoCfg, _, err := deps.loadRepoConfig(workDir)
+	if err != nil {
+		return err
+	}
+	scenarioTimeout, err := repoCfg.ScenarioTimeoutDuration()
+	if err != nil {
+		return err
+	}
+	if agentName == "" {
+		agentName = repoCfg.ReviewAgent()
+	}
+	if agentName == "" {
+		agentName = cfg.ReviewAgent()
+	}
+	if agentName == "" {
+		agentName = repoCfg.ImplAgent()
+	}
 
 	r := &review.Runner{
 		Gh:            deps.gh(),
@@ -2670,14 +2733,15 @@ func runReview(cmd *cobra.Command, deps Deps, raw string) error {
 		ScenarioAgent: deps.specAgent(stallTimeout, maxRuntime, cfg.FallbackAgents()...),
 		Git:           deps.gitRunner(),
 		Opts: review.Options{
-			PR:         pr,
-			Issue:      issueNumber,
-			Agent:      agentName,
-			LogDir:     filepath.Join(filepath.Dir(deps.stateFile()), "logs"),
-			WorkDir:    workDir,
-			Repository: deps.gitRunner().OriginURL(workDir),
-			RepoSlug:   git.RepoSlug(deps.gitRunner().OriginURL(workDir)),
-			StateDir:   filepath.Dir(deps.stateFile()),
+			PR:              pr,
+			Issue:           issueNumber,
+			Agent:           agentName,
+			LogDir:          filepath.Join(filepath.Dir(deps.stateFile()), "logs"),
+			WorkDir:         workDir,
+			Repository:      deps.gitRunner().OriginURL(workDir),
+			RepoSlug:        git.RepoSlug(deps.gitRunner().OriginURL(workDir)),
+			StateDir:        filepath.Dir(deps.stateFile()),
+			ScenarioTimeout: scenarioTimeout,
 		},
 	}
 	res, err := r.Review(cmd.Context())
@@ -2732,6 +2796,9 @@ func runLand(cmd *cobra.Command, deps Deps, raw string) error {
 	workDir, err := deps.workDir()
 	if err != nil {
 		return fmt.Errorf("land: working directory: %w", err)
+	}
+	if _, _, err := deps.loadRepoConfig(workDir); err != nil {
+		return fmt.Errorf("land: %w", err)
 	}
 	stateDir := filepath.Dir(deps.stateFile())
 	landLock, err := dispatch.AcquireLandLock(cmd.Context(), stateDir, deps.dispatchRepoKey(workDir))

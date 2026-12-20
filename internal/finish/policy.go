@@ -93,6 +93,7 @@ func matchRiskPattern(file, pattern string) bool {
 // Single source of truth: `lead finish` reads it, tests exercise it.
 var ProtectedPaths = []string{
 	"AGENTS.md",
+	".lead.json",
 	".github/",
 	".agents/",
 	".claude/",
@@ -103,41 +104,60 @@ var ProtectedPaths = []string{
 	"install.sh",
 }
 
-// GuardedFiles returns the subset of files matching ProtectedPaths, in
-// input order.
-func GuardedFiles(files []string) []string {
+// GuardedFiles returns the subset of files matching ProtectedPaths or
+// extraProtectedPaths, in input order.
+func GuardedFiles(files []string, extraProtectedPaths ...string) []string {
 	var hit []string
 	for _, f := range files {
-		if isProtectedPath(f) {
+		if isProtectedPath(f, extraProtectedPaths) {
 			hit = append(hit, f)
 		}
 	}
 	return hit
 }
 
-func isProtectedPath(file string) bool {
-	f := strings.TrimPrefix(strings.TrimSpace(file), "./")
+func isProtectedPath(file string, extra []string) bool {
+	f := strings.TrimPrefix(strings.TrimSpace(filepath.ToSlash(file)), "./")
+	if f == "" {
+		return false
+	}
 	for _, p := range ProtectedPaths {
-		switch {
-		case strings.HasSuffix(p, "/"):
-			if strings.HasPrefix(f, p) {
-				return true
-			}
-		case strings.HasSuffix(p, "*"):
-			if strings.HasPrefix(f, strings.TrimSuffix(p, "*")) {
-				return true
-			}
-		case p == "AGENTS.md":
-			if path.Base(f) == p {
-				return true
-			}
-		default:
-			if f == p {
-				return true
-			}
+		if matchProtectedPattern(f, p) {
+			return true
+		}
+	}
+	for _, p := range extra {
+		if matchProtectedPattern(f, p) {
+			return true
 		}
 	}
 	return false
+}
+
+func matchProtectedPattern(file, pattern string) bool {
+	p := strings.TrimPrefix(strings.TrimSpace(filepath.ToSlash(pattern)), "./")
+	if p == "" {
+		return false
+	}
+	switch {
+	case strings.HasSuffix(p, "/"):
+		return strings.HasPrefix(file, p)
+	case p == "AGENTS.md":
+		return path.Base(file) == p
+	case strings.ContainsAny(p, "*?["):
+		if !strings.Contains(p, "/") && strings.HasSuffix(p, "*") && !strings.ContainsAny(strings.TrimSuffix(p, "*"), "*?[") {
+			return strings.HasPrefix(file, strings.TrimSuffix(p, "*"))
+		}
+		if ok, err := path.Match(p, file); err == nil && ok {
+			return true
+		}
+		if strings.HasSuffix(p, "/*") {
+			return strings.HasPrefix(file, strings.TrimSuffix(p, "*"))
+		}
+		return false
+	default:
+		return file == p
+	}
 }
 
 // Policy is the merge policy (RFC §7.1).

@@ -310,3 +310,70 @@ func TestSuggestDeterministic(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyAndSuggestVerifyFail(t *testing.T) {
+	if got := ClassifyFailure(OutcomeRetry, "verify_cmd (go test ./...) failed: exit status 1"); got != FailureVerifyFail {
+		t.Errorf("ClassifyFailure(verify_cmd) = %q, want %q", got, FailureVerifyFail)
+	}
+	if got := ClassifyFailure(OutcomeBlocked, "verify_fail"); got != FailureVerifyFail {
+		t.Errorf("ClassifyFailure(verify_fail) = %q, want %q", got, FailureVerifyFail)
+	}
+	suggestions := Suggest(Stats{
+		Runs: 4,
+		ByFailureReason: map[string]int{
+			FailureVerifyFail: 2,
+		},
+	})
+	found := false
+	for _, sg := range suggestions {
+		if sg.Category == "verify_fail" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("Suggest missing verify_fail category: %+v", suggestions)
+	}
+}
+
+func TestTopPitfalls(t *testing.T) {
+	if got := TopPitfalls(nil, 3); len(got) != 0 {
+		t.Fatalf("TopPitfalls(nil) = %v, want empty", got)
+	}
+	// Single failures (< 2 occurrences) must not be emitted.
+	single := []Record{
+		{Outcome: OutcomeCompleted},
+		{Outcome: OutcomeRetry, FailureReason: FailureMergeConflict},
+		{Outcome: OutcomeRetry, FailureReason: FailureVerifyFail},
+	}
+	if got := TopPitfalls(single, 3); len(got) != 0 {
+		t.Fatalf("TopPitfalls(single) = %v, want empty", got)
+	}
+
+	recs := []Record{
+		{Outcome: OutcomeRetry, FailureReason: FailureMergeConflict},
+		{Outcome: OutcomeRetry, FailureReason: FailureMergeConflict},
+		{Outcome: OutcomeRetry, FailureReason: FailureMergeConflict},
+		{Outcome: OutcomeRetry, FailureReason: FailureVerifyFail},
+		{Outcome: OutcomeBlocked, FailureReason: FailureVerifyFail},
+		{Outcome: OutcomeRetry, FailureReason: FailureCIFail},
+		{Outcome: OutcomeRetry, FailureReason: FailureCIFail},
+		{Outcome: OutcomeRetry, FailureReason: FailureGuardrail},
+		{Outcome: OutcomeRetry, FailureReason: FailureGuardrail},
+		{Outcome: OutcomeRetry, FailureReason: FailureStallTimeout},
+	}
+	got := TopPitfalls(recs, 3)
+	if len(got) != 3 {
+		t.Fatalf("TopPitfalls len = %d (%v), want 3", len(got), got)
+	}
+	if !strings.HasPrefix(got[0], "merge_conflict (3x): ") {
+		t.Errorf("got[0] = %q, want prefix 'merge_conflict (3x): '", got[0])
+	}
+	// Tie between ci_fail (2x), guardrail (2x), verify_fail (2x) breaks alphabetically.
+	if !strings.HasPrefix(got[1], "ci_fail (2x): ") {
+		t.Errorf("got[1] = %q, want prefix 'ci_fail (2x): '", got[1])
+	}
+	if !strings.HasPrefix(got[2], "guardrail (2x): ") {
+		t.Errorf("got[2] = %q, want prefix 'guardrail (2x): '", got[2])
+	}
+}

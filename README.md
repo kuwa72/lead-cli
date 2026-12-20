@@ -70,7 +70,7 @@ Selecting an issue shows an `Evidence & Status` summary at the top of the previe
 | `lead disable` | disable this repository (remove lead-flow skill from all known skills dirs and the managed ignore block) |
 | `lead setup` | set up your user environment (shell completions, keybinding) |
 | `lead completion <shell>` | print a completion script (bash, zsh, fish, powershell) |
-| `lead doctor` | diagnose `gh`, agents, and branch protection |
+| `lead doctor` | diagnose `gh`, agents, branch protection, `inbox-config.json`, locks, and stale landings |
 | `lead update` | replace this binary with the latest release (direct installs only) |
 | `lead version` | show version |
 
@@ -140,17 +140,24 @@ This keeps `git status` clean after enabling: `.worktrees/` (used by `lead run -
 
 ## Configuration
 
-Settings are stored in `inbox-config.json` next to the state file
+User-global settings are stored in `inbox-config.json` next to the state file
 (`~/.local/state/lead/inbox-config.json` by default; `$XDG_STATE_HOME` and
 `$LEAD_STATE_FILE` move it). The file is normally written by the inbox
 Settings view (`,` / `S`), but can be edited by hand.
+
+Repository-level settings can also be placed in `.lead.json` at the repository
+root (`verify_cmd`, `parallel`, `protected_paths`, `high_risk_paths`,
+`max_diff_files`, `max_diff_lines`, `scenario_timeout`, `agents`). To prevent
+unmerged PRs from weakening guardrails or injecting commands, `.lead.json` is
+read strictly from the base branch git object (`origin/<base>`), never from
+the PR branch or working tree, and `.lead.json` itself is a protected file.
 
 Keys, types, defaults, and the environment variables that override them are
 documented in [docs/config.md](docs/config.md).
 
 ## Merge gate (computed, no approval)
 
-`lead finish <n> --merge` merges when three checks pass (issue #278):
+`lead finish <n> --merge` merges when four checks pass (issues #278, #347, #349):
 
 1. CI is green — `skipping`, `fail`, and `cancel` are failures; `neutral`
    keeps waiting and times out. `./test/run-tests.sh` must pass.
@@ -159,29 +166,44 @@ documented in [docs/config.md](docs/config.md).
    scenario file exists but no review result was recorded, finish pauses
    instead of merging. `lead ready` freezes the issue body's `## シナリオ`
    before implementation; a body that declares one but has no stored
-   scenario also pauses. Scenario runs fail closed if they pollute the
+   scenario also pauses. Scenario runs support `LEAD_SCENARIO_TIMEOUT`
+   (default 10m), retry transient startup/timeout errors once
+   (`DefaultMaxInfraRetries = 1`), and fail closed if they pollute the
    worktree outside `.lead-scenario`.
-3. `lead review <pr>` runs deterministic diff pre-checks (test-tampering
-   signals, change scope, 160 KiB priority-preserving diff budget) and
-   separates `BLOCKERS` from `ADVISORIES`; any non-empty `### BLOCKERS`
-   forces `VERDICT: needs-work`.
-4. The PR does not touch protected convention files (`AGENTS.md`, `.github/`,
-   `.claude/`, …).
+3. `lead review <pr>` runs read-only (`ReadOnlyArgv`) with JSONL structured
+   output extraction and deterministic diff pre-checks (test-tampering
+   signals, change scope, 160 KiB priority-preserving diff budget), separating
+   `BLOCKERS` from `ADVISORIES`. Any non-empty `### BLOCKERS` forces
+   `VERDICT: needs-work` and pauses auto-merge even when scenarios are `0/0`.
+4. Protected files and risk-tiered gates pass:
+   - Protected convention files (`AGENTS.md`, `.lead.json`, `.github/`,
+     `.claude/`, plus `.lead.json` `protected_paths`) never auto-merge.
+   - High-risk paths (`*auth*`, `*migration*`, `*secret*`, `*.tf`,
+     `Dockerfile*`, `.goreleaser*`, plus `.lead.json` `high_risk_paths`),
+     test-tampering signals, and blast-radius limits (default 30 files /
+     2000 lines, overridable via `.lead.json`) downgrade auto-merge to a human
+     pause.
 
 There is no approval step and no `risk:*` label gate any more; `review:pass`
-is advisory (it decides nothing on its own). When a scenario or protected
-path stops an attempted merge (`--merge` or the auto path), `lead finish`
-exits 0, prints the reason, and comments it on the issue. A failing CI check
-is an error (exit 1) and is not posted as a pause.
+is advisory (it decides nothing on its own). When a scenario, risk-tiered
+gate, or protected path stops an attempted merge (`--merge` or the auto path),
+`lead finish` exits 0, prints the reason, and comments it on the issue. A
+failing CI check is an error (exit 1) and is not posted as a pause.
 
-`lead dispatch` branches new worktrees from `origin/<base>`, refills freed
-slots continuously without waiting for slower sibling workers, stops the
-implementation agent at the PR, and runs `lead land <issue> --pr <pr>` under
-a repository land lock: auto-rebasing against `origin/<base>` when needed,
-re-checking the post-rebase head SHA, reviewing first, and finishing only when
-the review passed. Merge conflicts use a dedicated conflict-resolution retry
-budget (`DefaultMaxConflictAttempts = 2`) with rebase handoff. The implementer
-never judges or merges its own work (issue #298).
+`lead dispatch` branches new worktrees from `origin/<base>`, injects recurring
+repository pitfalls (`## Known Repo Pitfalls`, extracted from `runs.jsonl` via
+`ledger.TopPitfalls`) into initial prompts, refills freed slots continuously
+without waiting for slower sibling workers, stops the implementation agent at
+the PR, runs `.lead.json`'s `verify_cmd` inside the worktree with up to 2
+repair rounds (`DefaultMaxVerifyAttempts = 2`, recording `verify_fail`) before
+landing, and runs `lead land <issue> --pr <pr>` under a repository land lock:
+auto-rebasing against `origin/<base>` when needed, re-checking the post-rebase
+head SHA, reviewing first, and finishing only when the review passed. Merge
+conflicts use a dedicated conflict-resolution retry budget
+(`DefaultMaxConflictAttempts = 2`), pre-launch `OutcomeError` failures count
+against `MaxAttempts`, and quota/auth errors fail over across
+`agents.fallbacks`. The implementer never judges or merges its own work
+(issue #298).
 
 `--override-guardrail` is the only human-only flag: it is the one way past the
 protected-file guardrail. An unattended agent must never pass it.

@@ -49,6 +49,7 @@ const (
 	FailureRateLimit       = "rate_limit"
 	FailureAuthError       = "auth_error"
 	FailureGuardrail       = "guardrail"
+	FailureVerifyFail      = "verify_fail"
 	FailureAgentError      = "agent_error"
 	FailurePostMergeRevert = "postmerge_revert"
 )
@@ -145,6 +146,9 @@ func ClassifyFailure(outcome string, errMsg string) string {
 		strings.Contains(lower, "timeout waiting for checks") ||
 		strings.Contains(lower, "land: ci:"):
 		return FailureCIFail
+	case strings.Contains(lower, "verify_cmd") ||
+		strings.Contains(lower, "verify_fail"):
+		return FailureVerifyFail
 	}
 
 	if outcome == OutcomePaused {
@@ -525,7 +529,8 @@ func Suggest(s Stats) []Suggestion {
 		{FailureAuthError, "auth_error", "Refresh expired agent credentials/OAuth login and configure `agents.fallbacks` in inbox-config.json."},
 		{FailureReviewNeedsWork, "review_needs_work", "Align implementation prompts/AGENTS.md with review standards and require local `./test/run-tests.sh` before PR creation."},
 		{FailureCIFail, "ci_fail", "Ensure agents run the full local test/lint suite matching CI before opening or updating PRs."},
-		{FailureGuardrail, "guardrail", "Keep protected files (`AGENTS.md`, `.agents/`) out of automated agent scope unless explicitly required."},
+		{FailureVerifyFail, "verify_fail", "Review `.lead.json` `verify_cmd` failures and ensure agents run the exact command locally before stopping."},
+		{FailureGuardrail, "guardrail", "Keep protected files (`AGENTS.md`, `.lead.json`, `.agents/`) out of automated agent scope unless explicitly required."},
 		{FailurePostMergeRevert, "postmerge_revert", "Strengthen pre-merge CI and scenario coverage to catch regressions before landing on main."},
 	}
 	for _, rule := range reasonRules {
@@ -575,4 +580,95 @@ func Suggest(s Stats) []Suggestion {
 	}
 
 	return out
+}
+
+const (
+	minPitfallCount         = 2
+	maxRecentPitfallRecords = 100
+)
+
+// TopPitfalls extracts up to maxItems recurring (>= 2 occurrences) failure
+// patterns from recent repository records, ordered by frequency descending,
+// formatted as single-line guidance strings for prompt injection (issue #349).
+func TopPitfalls(records []Record, maxItems int) []string {
+	if maxItems <= 0 || len(records) == 0 {
+		return nil
+	}
+	if len(records) > maxRecentPitfallRecords {
+		records = records[len(records)-maxRecentPitfallRecords:]
+	}
+	counts := map[string]int{}
+	seenReverts := map[string]bool{}
+	for _, r := range records {
+		if r.FailureReason == "" {
+			continue
+		}
+		if r.FailureReason == FailurePostMergeRevert && r.RevertOf != "" {
+			if seenReverts[r.RevertOf] {
+				continue
+			}
+			seenReverts[r.RevertOf] = true
+		}
+		counts[r.FailureReason]++
+	}
+	type item struct {
+		reason string
+		count  int
+	}
+	var frequent []item
+	for reason, cnt := range counts {
+		if cnt >= minPitfallCount {
+			frequent = append(frequent, item{reason: reason, count: cnt})
+		}
+	}
+	if len(frequent) == 0 {
+		return nil
+	}
+	sort.Slice(frequent, func(i, j int) bool {
+		if frequent[i].count != frequent[j].count {
+			return frequent[i].count > frequent[j].count
+		}
+		return frequent[i].reason < frequent[j].reason
+	})
+	if len(frequent) > maxItems {
+		frequent = frequent[:maxItems]
+	}
+	out := make([]string, 0, len(frequent))
+	for _, it := range frequent {
+		out = append(out, fmt.Sprintf("%s (%dx): %s", it.reason, it.count, pitfallAdvice(it.reason)))
+	}
+	return out
+}
+
+func pitfallAdvice(reason string) string {
+	switch reason {
+	case FailureMergeConflict:
+		return "rebase onto origin/main early and keep edits minimal"
+	case FailureVerifyFail:
+		return "run the repo verify_cmd locally and fix all failures before pushing"
+	case FailureCIFail:
+		return "run the full local test/lint suite matching CI before opening or updating the PR"
+	case FailureReviewNeedsWork:
+		return "verify acceptance criteria, edge cases, and tests before stopping at the PR"
+	case FailureScenarioFail:
+		return "validate issue scenario steps end-to-end with real inputs and keep worktree clean"
+	case FailureScenarioError:
+		return "ensure scenario prerequisites and test commands execute cleanly without errors"
+	case FailureStallTimeout:
+		return "keep commands bounded with timeouts and avoid silent hangs"
+	case FailureThrashingLoop:
+		return "stop repeating failing commands; inspect the root cause before retrying"
+	case FailureGuardrail:
+		return "never modify protected files (AGENTS.md, .lead.json, .github/, .claude/, etc.)"
+	case FailurePostMergeRevert:
+		return "verify build and smoke checks on a clean state before finishing"
+	case FailureRateLimit:
+		return "keep tool calls and diff inspection concise to avoid quota limits"
+	case FailureAuthError:
+		return "avoid repeated auth retries when credentials are missing"
+	case FailureAgentError:
+		return "confirm everything compiles, tests pass, and the PR is pushed cleanly"
+	default:
+		return "avoid repeating this failure pattern; inspect prior cause carefully"
+	}
 }

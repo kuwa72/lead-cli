@@ -113,6 +113,9 @@ type Options struct {
 	// protected-file guardrail (issue #230). Merge alone does not: the
 	// headless completion definition merges with --merge.
 	OverrideGuardrail bool
+	// ProtectedPaths adds paths/patterns on top of ProtectedPaths that
+	// require --override-guardrail before merging (issue #349).
+	ProtectedPaths []string
 	// HighRiskPaths adds patterns on top of DefaultHighRiskPaths that
 	// downgrade auto-merge to a human pause (issue #347).
 	HighRiskPaths []string
@@ -425,7 +428,7 @@ func Run(ctx context.Context, gh ports.GhClient, store *state.Store, issue int, 
 	if err != nil {
 		return Result{}, fmt.Errorf("PR #%d: list files (guardrail): %w", prNumber, err)
 	}
-	guarded := GuardedFiles(files)
+	guarded := GuardedFiles(files, opts.ProtectedPaths...)
 
 	if err := WaitChecksInDir(ctx, gh, prNumber, opts.WorkDir, opts.timeout(), opts.pollInterval(), opts.sleep); err != nil {
 		return Result{}, err
