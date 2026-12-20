@@ -420,9 +420,21 @@ func TestSpecAgent_WiresFallbacksAndSayFailsOver(t *testing.T) {
 	if !reflect.DeepEqual(er.Fallbacks, []string{"codex", "gemini"}) {
 		t.Errorf("Fallbacks = %v, want [codex gemini]", er.Fallbacks)
 	}
+	if er.ReadOnly {
+		t.Errorf("specAgent.ReadOnly = true, want false")
+	}
+
+	roRunner := (Deps{}).readOnlySpecAgent(time.Second, 2*time.Second, "codex", "gemini")
+	roER, ok := roRunner.(*spec.ExecRunner)
+	if !ok {
+		t.Fatalf("readOnlySpecAgent = %T, want *spec.ExecRunner", roRunner)
+	}
+	if !roER.ReadOnly {
+		t.Errorf("readOnlySpecAgent.ReadOnly = false, want true")
+	}
 
 	testutil.InstallDummy(t, "claude", `echo "429 Too Many Requests" >&2; exit 1`)
-	testutil.InstallDummy(t, "codex", `echo '[{"title":"t","body":"b"}]'`)
+	codexLog := testutil.InstallDummy(t, "codex", `echo '[{"title":"t","body":"b"}]'`)
 	stateFile := filepath.Join(t.TempDir(), "state", "workflows.json")
 	writeInboxConfig(t, stateFile, `{"agent":"claude","agents":{"fallbacks":["codex"]}}`)
 	deps := Deps{Gh: &testutil.FakeGhClient{}, StateFile: stateFile, WorkDir: t.TempDir()}
@@ -430,5 +442,9 @@ func TestSpecAgent_WiresFallbacksAndSayFailsOver(t *testing.T) {
 	out, err := executeSay(t, deps, "add failover", "--dry-run")
 	if err != nil {
 		t.Fatalf("say with fallback failed: %v\n%s", err, out)
+	}
+	codexArgs := testutil.LogText(t, codexLog)
+	if !strings.Contains(codexArgs, "<--sandbox>\n<read-only>") {
+		t.Errorf("say fallback codex did not run in read-only mode:\n%s", codexArgs)
 	}
 }

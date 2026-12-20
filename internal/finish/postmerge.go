@@ -13,6 +13,7 @@ import (
 
 	"github.com/kuwa72/lead-cli/internal/adapters/agent"
 	"github.com/kuwa72/lead-cli/internal/inbox"
+	"github.com/kuwa72/lead-cli/internal/logtail"
 	"github.com/kuwa72/lead-cli/internal/ports"
 )
 
@@ -303,23 +304,28 @@ func AgentSmoke(ctx context.Context, opts PostMergeOptions, dir string) error {
 		return &smokeSetupError{err: fmt.Errorf("postmerge: agent %q unavailable: %w", agentName, runErr)}
 	}
 
-	verdict := parseSmokeVerdict(string(out))
+	extracted := logtail.ExtractAssistantText(string(out))
+	verdict := parseSmokeVerdict(extracted)
+	errExcerpt := extracted
+	if strings.TrimSpace(errExcerpt) == "" {
+		errExcerpt = string(out)
+	}
 	switch verdict {
 	case "pass":
 		if runErr != nil {
-			return &smokeSetupError{err: fmt.Errorf("postmerge: agent %q exited with error despite pass verdict: %w\n%s", agentName, runErr, tailLines(string(out), 20))}
+			return &smokeSetupError{err: fmt.Errorf("postmerge: agent %q exited with error despite pass verdict: %w\n%s", agentName, runErr, tailLines(errExcerpt, 20))}
 		}
 		return nil
 	case "fail":
 		if runErr != nil {
-			return fmt.Errorf("postmerge: SMOKE: fail (%v)\n%s", runErr, tailLines(string(out), 20))
+			return fmt.Errorf("postmerge: SMOKE: fail (%v)\n%s", runErr, tailLines(errExcerpt, 20))
 		}
-		return fmt.Errorf("postmerge: SMOKE: fail\n%s", tailLines(string(out), 20))
+		return fmt.Errorf("postmerge: SMOKE: fail\n%s", tailLines(errExcerpt, 20))
 	default:
 		if runErr != nil {
-			return &smokeSetupError{err: fmt.Errorf("postmerge: agent %q failed without smoke verdict: %w\n%s", agentName, runErr, tailLines(string(out), 20))}
+			return &smokeSetupError{err: fmt.Errorf("postmerge: agent %q failed without smoke verdict: %w\n%s", agentName, runErr, tailLines(errExcerpt, 20))}
 		}
-		return &smokeSetupError{err: fmt.Errorf("postmerge: missing or unrecognized smoke verdict (last non-empty line must be 'SMOKE: pass' or 'SMOKE: fail')\n%s", tailLines(string(out), 20))}
+		return &smokeSetupError{err: fmt.Errorf("postmerge: missing or unrecognized smoke verdict (last non-empty line must be 'SMOKE: pass' or 'SMOKE: fail')\n%s", tailLines(errExcerpt, 20))}
 	}
 }
 
@@ -348,7 +354,8 @@ func buildSmokePrompt(opts PostMergeOptions, dir string) string {
 }
 
 func parseSmokeVerdict(out string) string {
-	lines := strings.Split(out, "\n")
+	text := logtail.ExtractAssistantText(out)
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {

@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Flags below were confirmed against each CLI's `--help` on 2026-09-08
+// Flags below were confirmed against each CLI's `--help` on 2026-12-20
 // (AGENTS.md test rule 2: never guess external CLI flags).
 func TestHeadlessArgv_MapsVerifiedFlags(t *testing.T) {
 	const p = "Issue #7: do it"
@@ -15,12 +15,12 @@ func TestHeadlessArgv_MapsVerifiedFlags(t *testing.T) {
 		agent string
 		want  []string
 	}{
-		{"claude", []string{"claude", "-p", "--dangerously-skip-permissions", p}},
-		{"codex", []string{"codex", "exec", "--dangerously-bypass-approvals-and-sandbox", p}},
-		{"agy", []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "24h0m0s", "-p", p}},
-		{"", []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "24h0m0s", "-p", p}},
-		{"gemini", []string{"gemini", "-y", p}},
-		{"opencode", []string{"opencode", "run", "--auto", p}},
+		{"claude", []string{"claude", "-p", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose", p}},
+		{"codex", []string{"codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--json", p}},
+		{"agy", []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "24h0m0s", "--output-format", "stream-json", "-p", p}},
+		{"", []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "24h0m0s", "--output-format", "stream-json", "-p", p}},
+		{"gemini", []string{"gemini", "-y", "-o", "stream-json", "-p", p}},
+		{"opencode", []string{"opencode", "run", "--auto", "--format", "json", p}},
 		{"devin", []string{"devin", "--permission-mode", "dangerous", "-p", p}},
 	}
 	for _, c := range cases {
@@ -30,6 +30,63 @@ func TestHeadlessArgv_MapsVerifiedFlags(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%q: argv = %q, want %q", c.agent, got, c.want)
+		}
+	}
+}
+
+func TestReadOnlyArgv_MapsVerifiedFlags(t *testing.T) {
+	const p = "Review PR #7"
+	cases := []struct {
+		agent string
+		want  []string
+	}{
+		{"claude", []string{"claude", "-p", "--permission-mode", "plan", "--output-format", "stream-json", "--verbose", p}},
+		{"codex", []string{"codex", "exec", "--sandbox", "read-only", "--json", p}},
+		{"agy", []string{"agy", "--mode", "plan", "--print-timeout", "24h0m0s", "--output-format", "stream-json", "-p", p}},
+		{"", []string{"agy", "--mode", "plan", "--print-timeout", "24h0m0s", "--output-format", "stream-json", "-p", p}},
+		{"gemini", []string{"gemini", "--approval-mode", "plan", "-o", "stream-json", "-p", p}},
+		{"opencode", []string{"opencode", "run", "--agent", "plan", "--auto", "--format", "json", p}},
+		{"devin", []string{"devin", "--permission-mode", "normal", "-p", p}},
+	}
+	for _, c := range cases {
+		got, err := ReadOnlyArgv(c.agent, p)
+		if err != nil {
+			t.Fatalf("%q: unexpected error %v", c.agent, err)
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%q: argv = %q, want %q", c.agent, got, c.want)
+		}
+	}
+}
+
+func TestReadOnlyArgv_AgyPromptFollowsPrintFlag(t *testing.T) {
+	const prompt = "Issue #348: keep -p adjacent to prompt in read-only mode"
+	argv, err := ReadOnlyArgv("agy", prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi, oi := -1, -1
+	for i, a := range argv {
+		switch a {
+		case "-p":
+			pi = i
+		case "--output-format":
+			oi = i
+		}
+	}
+	if pi < 0 || pi+1 >= len(argv) || argv[pi+1] != prompt {
+		t.Fatalf("token after -p = %v, want %q", argv, prompt)
+	}
+	if oi < 0 || oi > pi {
+		t.Errorf("--output-format must precede -p (index %d vs -p at %d): %q", oi, pi, argv)
+	}
+}
+
+func TestReadOnlyArgv_UnsupportedAgents(t *testing.T) {
+	for _, name := range []string{"nope", "cursor"} {
+		_, err := ReadOnlyArgv(name, "x")
+		if !errors.Is(err, ErrHeadlessUnsupported) {
+			t.Errorf("%q: err = %v, want ErrHeadlessUnsupported", name, err)
 		}
 	}
 }

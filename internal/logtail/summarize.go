@@ -2,6 +2,7 @@ package logtail
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -198,6 +199,50 @@ func (a *jsonAccumulator) consume(obj map[string]any) {
 		}
 	case "step_finish":
 		a.consumeStepFinish(obj)
+	case "":
+		if ev := strField(obj, "event"); ev != "" {
+			a.consumeEvent(ev, obj)
+		}
+	}
+}
+
+func (a *jsonAccumulator) consumeEvent(ev string, obj map[string]any) {
+	switch ev {
+	case "step_update":
+		su := mapField(obj, "step_update")
+		if su == nil {
+			return
+		}
+		switch strField(su, "step_type") {
+		case "tool":
+			id := fmt.Sprintf("agy:%s:%d", strField(su, "conversation_id"), intField(su, "step_index"))
+			a.recordTool(id, strField(su, "tool_name"))
+		case "agent_response":
+			if td := strField(su, "text_delta"); td != "" {
+				a.setStep(td)
+			}
+			if u := mapField(su, "usage"); u != nil {
+				in, out := extractTokens(u)
+				a.msgIn, a.msgOut = in, out
+			}
+		}
+	case "result":
+		res := mapField(obj, "result")
+		if res == nil {
+			return
+		}
+		if u := mapField(res, "usage"); u != nil {
+			a.resultIn, a.resultOut = extractTokens(u)
+		}
+		if strings.EqualFold(strField(res, "status"), "error") || strField(res, "error") != "" {
+			a.setError(firstNonEmpty(strField(res, "error"), extractErrorText(res)))
+			return
+		}
+		if resp := strField(res, "response"); resp != "" {
+			a.setStep(resp)
+		}
+	case "error":
+		a.setError(extractErrorText(obj))
 	}
 }
 

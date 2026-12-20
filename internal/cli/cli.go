@@ -92,6 +92,14 @@ type Deps struct {
 }
 
 func (d Deps) specAgent(stallTimeout, maxRuntime time.Duration, fallbacks ...string) spec.AgentRunner {
+	return d.specAgentWithReadOnly(false, stallTimeout, maxRuntime, fallbacks...)
+}
+
+func (d Deps) readOnlySpecAgent(stallTimeout, maxRuntime time.Duration, fallbacks ...string) spec.AgentRunner {
+	return d.specAgentWithReadOnly(true, stallTimeout, maxRuntime, fallbacks...)
+}
+
+func (d Deps) specAgentWithReadOnly(readOnly bool, stallTimeout, maxRuntime time.Duration, fallbacks ...string) spec.AgentRunner {
 	if d.SpecAgent != nil {
 		return d.SpecAgent
 	}
@@ -100,6 +108,7 @@ func (d Deps) specAgent(stallTimeout, maxRuntime time.Duration, fallbacks ...str
 		StallTimeout: stallTimeout,
 		MaxRuntime:   maxRuntime,
 		Fallbacks:    fallbacks,
+		ReadOnly:     readOnly,
 	}
 }
 
@@ -1004,7 +1013,7 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		}
 		r := &spec.Runner{
 			Gh:     deps.gh(),
-			Agent:  deps.specAgent(stallTimeout, sayMaxRuntime, cfg.FallbackAgents()...),
+			Agent:  deps.readOnlySpecAgent(stallTimeout, sayMaxRuntime, cfg.FallbackAgents()...),
 			Out:    cmd.OutOrStdout(),
 			Notify: notifier,
 			Opts: spec.Options{
@@ -1043,7 +1052,7 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		}
 		r := &spec.Runner{
 			Gh:     deps.gh(),
-			Agent:  deps.specAgent(stallTimeout, sayMaxRuntime, cfg.FallbackAgents()...),
+			Agent:  deps.readOnlySpecAgent(stallTimeout, sayMaxRuntime, cfg.FallbackAgents()...),
 			Out:    cmd.OutOrStdout(),
 			Notify: notifier,
 			Opts: spec.Options{
@@ -1529,7 +1538,7 @@ func runSay(cmd *cobra.Command, deps Deps, oneLiner string) error {
 	repo := deps.gitRunner().OriginURL(cwd)
 	r := &spec.Runner{
 		Gh:     deps.gh(),
-		Agent:  deps.specAgent(stall, maxRun, cfg.FallbackAgents()...),
+		Agent:  deps.readOnlySpecAgent(stall, maxRun, cfg.FallbackAgents()...),
 		Out:    cmd.OutOrStdout(),
 		Notify: notify.New(notify.Options{Disabled: cfg.NotifyDisabled}),
 		Opts: spec.Options{
@@ -2656,9 +2665,10 @@ func runReview(cmd *cobra.Command, deps Deps, raw string) error {
 	}
 
 	r := &review.Runner{
-		Gh:    deps.gh(),
-		Agent: deps.specAgent(stallTimeout, maxRuntime, cfg.FallbackAgents()...),
-		Git:   deps.gitRunner(),
+		Gh:            deps.gh(),
+		Agent:         deps.readOnlySpecAgent(stallTimeout, maxRuntime, cfg.FallbackAgents()...),
+		ScenarioAgent: deps.specAgent(stallTimeout, maxRuntime, cfg.FallbackAgents()...),
+		Git:           deps.gitRunner(),
 		Opts: review.Options{
 			PR:         pr,
 			Issue:      issueNumber,

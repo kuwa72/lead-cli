@@ -197,3 +197,28 @@ func TestPostMerge_SetupErrors_DoNotRevert(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentSmoke_JSONLOutput(t *testing.T) {
+	claudeJSONL := strings.Join([]string{
+		`{"type":"system","subtype":"init"}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"go test passed\nSMOKE: pass"}`,
+	}, "\n")
+	ag := &fakeSmokeAgent{out: []byte(claudeJSONL)}
+	if err := AgentSmoke(context.Background(), PostMergeOptions{
+		Issue: 36, PR: 7, Agent: ag, AgentName: "claude", LogDir: t.TempDir(),
+	}, t.TempDir()); err != nil {
+		t.Fatalf("AgentSmoke(claudeJSONL) = %v, want nil", err)
+	}
+
+	agyFail := strings.Join([]string{
+		`{"event":"init","conversation_id":"c1"}`,
+		`{"event":"result","result":{"status":"SUCCESS","response":"build failed\nSMOKE: fail\n"}}`,
+	}, "\n")
+	err := AgentSmoke(context.Background(), PostMergeOptions{
+		Issue: 36, PR: 7, Agent: &fakeSmokeAgent{out: []byte(agyFail)}, AgentName: "agy", LogDir: t.TempDir(),
+	}, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "SMOKE: fail") {
+		t.Fatalf("AgentSmoke(agyFail) = %v, want SMOKE: fail error", err)
+	}
+}

@@ -66,10 +66,10 @@ func TestSay_WiresAgentFlagAndCreatesIssue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lead say: %v\n%s", err, out)
 	}
-	if len(ag.Argv) != 1 || ag.Argv[0][0] != "claude" || ag.Argv[0][1] != "-p" || ag.Argv[0][2] != "--dangerously-skip-permissions" {
+	if len(ag.Argv) != 1 || len(ag.Argv[0]) < 8 || ag.Argv[0][0] != "claude" || ag.Argv[0][1] != "-p" || ag.Argv[0][2] != "--permission-mode" || ag.Argv[0][3] != "plan" {
 		t.Fatalf("agent argv = %q", ag.Argv)
 	}
-	if !strings.Contains(ag.Argv[0][3], "make x work") {
+	if !strings.Contains(ag.Argv[0][len(ag.Argv[0])-1], "make x work") {
 		t.Error("prompt lacks one-liner")
 	}
 	if ag.Dirs[0] != deps.WorkDir {

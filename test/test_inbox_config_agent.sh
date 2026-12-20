@@ -102,11 +102,12 @@ write_config() { printf '%s' "$1" > "$tmp/state/inbox-config.json"; }
 # --- 1. config agent=claude ---------------------------------------------------
 write_config '{"agent":"claude"}'
 
-# say --dry-run runs the spec agent headlessly with claude argv.
+# say --dry-run runs the spec agent headlessly in read-only mode with claude argv.
 : > "$tmp/claude.log"; : > "$tmp/agy.log"
 out="$(cd "$repo" && "$tmp/lead" say "x" --dry-run 2>&1)" || fail "say exited non-zero: $out"
 grep -qxF '<-p>' "$tmp/claude.log" || fail "say did not run claude -p: $(cat "$tmp/claude.log")"
-grep -qxF '<--dangerously-skip-permissions>' "$tmp/claude.log" || fail "say claude argv lacks skip-permissions"
+grep -qxF '<--permission-mode>' "$tmp/claude.log" || fail "say claude argv lacks --permission-mode: $(cat "$tmp/claude.log")"
+grep -qxF '<plan>' "$tmp/claude.log" || fail "say claude argv lacks plan mode: $(cat "$tmp/claude.log")"
 [ -s "$tmp/agy.log" ] && fail "say ran agy despite config=claude"
 
 # LEAD_SPEC_AGENT beats config (say only).

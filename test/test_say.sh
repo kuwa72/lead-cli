@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # issue #94: `lead say` (仕様 AI) の振る舞いテスト。
 # 一時HOME・一時リポジトリ・ダミー gh・ダミーエージェント（claude）の下で
-#   - 一言 → エージェントをヘッドレス起動（-p --dangerously-skip-permissions）
+#   - 一言 → エージェントを Read-Only ヘッドレス起動（-p --permission-mode plan --output-format stream-json --verbose）
 #   - 返った JSON 配列 → gh issue create --title ... --label needs-review
 #   - 複数件は本文で相互参照（gh issue edit）
 #   - --follow-up N: 元 Issue を取得し本文に #N を含む
@@ -98,7 +98,9 @@ EOF
 out="$(cd "$repo" && "$tmp/lead" say "一言で Issue を起票したい" --agent claude 2>&1)" || fail "lead say exited non-zero: $out"
 
 grep -qxF '<-p>' "$AGENT_LOG" || fail "agent missing -p: $(cat "$AGENT_LOG")"
-grep -qxF '<--dangerously-skip-permissions>' "$AGENT_LOG" || fail "agent missing skip-permissions flag"
+grep -qxF '<--permission-mode>' "$AGENT_LOG" || fail "agent missing --permission-mode flag: $(cat "$AGENT_LOG")"
+grep -qxF '<plan>' "$AGENT_LOG" || fail "agent missing plan mode value: $(cat "$AGENT_LOG")"
+grep -qxF '<stream-json>' "$AGENT_LOG" || fail "agent missing stream-json format: $(cat "$AGENT_LOG")"
 grep -q '一言で Issue を起票したい' "$AGENT_LOG" || fail "prompt lacks the one-liner"
 grep -q 'NO GREP TESTS IN THIS REPO' "$AGENT_LOG" || fail "prompt lacks AGENTS.md content"
 grep -qxF "CWD=$repo" "$AGENT_LOG" || fail "agent cwd was not the repo: $(cat "$AGENT_LOG")"

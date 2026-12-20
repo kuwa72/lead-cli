@@ -1152,3 +1152,86 @@ func TestReview_PassesScenarioTimeoutToRunner(t *testing.T) {
 		t.Fatalf("timeout took %s, want bounded wait", elapsed)
 	}
 }
+
+func TestReview_UsesReadOnlyArgvForDiffAndScenarioAgentForScenario(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := scenario.Save(scenario.Path(stateDir, "o/r", 246), "## Steps\n1. passes\n"); err != nil {
+		t.Fatal(err)
+	}
+	gh := reviewGh()
+	diffAgent := &fakeAgent{out: []byte("VERDICT: pass")}
+	scAgent := &scenarioAgent{
+		review: nil,
+		runner: "#!/bin/sh\necho 'SCENARIO 1: pass'\n",
+	}
+	// Make scenarioAgent treat call==1 as generator directly when used as ScenarioAgent.
+	scAgent.call = 1
+	dir := t.TempDir()
+	r := &Runner{
+		Gh:            gh,
+		Agent:         diffAgent,
+		ScenarioAgent: scAgent,
+		Git:           &fakeGit{head: testSHA, main: dir},
+		Opts:          Options{PR: 7, Agent: "claude", LogDir: dir, WorkDir: dir, Repository: "o/r", RepoSlug: "o/r", StateDir: stateDir},
+	}
+
+	res, err := r.Review(context.Background())
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	if !res.Passed || res.ScenariosPassed != 1 || res.ScenariosTotal != 1 {
+		t.Fatalf("Result = %+v, want passed 1/1", res)
+	}
+	if diffAgent.calls != 1 {
+		t.Fatalf("diffAgent calls = %d, want 1", diffAgent.calls)
+	}
+	wantPrefix := []string{"claude", "-p", "--permission-mode", "plan", "--output-format", "stream-json", "--verbose"}
+	if len(diffAgent.argv) < len(wantPrefix) || !reflect.DeepEqual(diffAgent.argv[:len(wantPrefix)], wantPrefix) {
+		t.Errorf("diffAgent argv = %q, want read-only prefix %q", diffAgent.argv, wantPrefix)
+	}
+}
+
+func TestReview_ParsesJSONLOutputAndPostsCleanComment(t *testing.T) {
+	gh := reviewGh()
+	jsonl := strings.Join([]string{
+		`{"type":"system","subtype":"init"}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"Reading diff..."},{"type":"tool_use","id":"t1","name":"Read"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"### BLOCKERS\n- none\n\n### ADVISORIES\n- add edge test\n\nVERDICT: pass"}`,
+	}, "\n")
+	r := newRunner(t, gh, &fakeAgent{out: []byte(jsonl)})
+
+	res, err := r.Review(context.Background())
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	if !res.Passed || res.Verdict != VerdictPass {
+		t.Fatalf("Result = %+v, want pass", res)
+	}
+	if len(res.Advisories) != 1 || res.Advisories[0] != "add edge test" {
+		t.Errorf("Advisories = %v, want [add edge test]", res.Advisories)
+	}
+	if len(gh.PRComments) != 1 {
+		t.Fatalf("PRComments = %d, want 1", len(gh.PRComments))
+	}
+	if strings.Contains(gh.PRComments[0].Body, `"subtype":"init"`) {
+		t.Errorf("PR comment leaked raw JSONL:\n%s", gh.PRComments[0].Body)
+	}
+	if !strings.Contains(gh.PRComments[0].Body, "add edge test") {
+		t.Errorf("PR comment missing extracted advisory:\n%s", gh.PRComments[0].Body)
+	}
+}
+
+func TestParseVerdict_And_ParseFindings_JSONL(t *testing.T) {
+	codexJSONL := strings.Join([]string{
+		`{"type":"thread.started","thread_id":"th1"}`,
+		`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"### BLOCKERS\n- sql injection\n\nVERDICT: needs-work"}}`,
+	}, "\n")
+	v, ok := ParseVerdict([]byte(codexJSONL))
+	if !ok || v != VerdictNeedsWork {
+		t.Errorf("ParseVerdict(codexJSONL) = (%q, %v), want (needs-work, true)", v, ok)
+	}
+	b, _ := ParseFindings([]byte(codexJSONL))
+	if len(b) != 1 || b[0] != "sql injection" {
+		t.Errorf("ParseFindings(codexJSONL) = %v, want [sql injection]", b)
+	}
+}
