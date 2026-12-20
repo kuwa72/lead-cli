@@ -79,6 +79,7 @@ type Item struct {
 	PID              int
 	LogPath          string
 	LastError        string
+	PolicyReason     string
 	Branch           string
 	PRNumber         int
 	MergedAt         time.Time
@@ -136,7 +137,7 @@ func Build(needsReview, blocked []ports.IssueSummary, merged []ports.MergedIssue
 	}
 	enrich := func(it Item) Item {
 		if w, ok := byIssue[it.Number]; ok {
-			it.Agent, it.Attempts, it.ConflictAttempts, it.PID, it.LogPath, it.LastError, it.Branch, it.PRNumber = w.Agent, w.Attempts, w.ConflictAttempts, w.PID, w.LogPath, w.LastError, w.Branch, firstPRNumber(w.PullRequests)
+			it.Agent, it.Attempts, it.ConflictAttempts, it.PID, it.LogPath, it.LastError, it.PolicyReason, it.Branch, it.PRNumber = w.Agent, w.Attempts, w.ConflictAttempts, w.PID, w.LogPath, w.LastError, w.PolicyReason, w.Branch, firstPRNumber(w.PullRequests)
 		}
 		return it
 	}

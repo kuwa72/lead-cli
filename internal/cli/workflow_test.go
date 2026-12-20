@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kuwa72/lead-cli/internal/adapters/git"
+	"github.com/kuwa72/lead-cli/internal/landing"
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/state"
 	"github.com/kuwa72/lead-cli/internal/testutil"
@@ -530,5 +531,39 @@ func TestStatus_ShowsResumeInstruction(t *testing.T) {
 	want := "Next: resume with lead resume 36"
 	if !strings.Contains(out, want) {
 		t.Errorf("status output missing %q, got:\n%s", want, out)
+	}
+}
+
+func TestClean_ClearsLandingAndPrunesDeletedWorktree(t *testing.T) {
+	repo := initRepo(t)
+	deps, _, stateFile := workflowDeps(t, repo)
+	if _, err := executeWith(t, deps, "run", "36", "--worktree"); err != nil {
+		t.Fatal(err)
+	}
+	wt := loadState(t, stateFile)[0].Worktree
+	stateDir := filepath.Dir(stateFile)
+	if err := landing.Write(stateDir, landing.State{Issue: 36, PR: 10, Stage: landing.StageCI, PID: 999999}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate manual deletion of the worktree directory before `lead clean`.
+	if err := os.RemoveAll(wt); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := executeWith(t, deps, "clean", "36")
+	if err != nil {
+		t.Fatalf("clean 36: %v\n%s", err, out)
+	}
+	if _, statErr := os.Stat(landing.Path(stateDir, 36)); !os.IsNotExist(statErr) {
+		t.Errorf("landing/36.json still present after clean: %v", statErr)
+	}
+	wts, err := git.New().WorktreeList(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range wts {
+		if w.Path == wt {
+			t.Errorf("deleted worktree %q still registered in git worktree list (not pruned)", wt)
+		}
 	}
 }

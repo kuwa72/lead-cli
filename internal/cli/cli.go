@@ -1067,7 +1067,7 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		}
 		return fmt.Sprintf("Redrafted #%d (needs-review)", number), nil
 	}
-	opts.OverrideBlocked = func(ctx context.Context, number int, prNumber int) (string, error) {
+	opts.OverrideBlocked = func(ctx context.Context, number int, prNumber int, overrideGuardrail bool) (string, error) {
 		var postMerge *finish.PostMergeOptions
 		if os.Getenv("LEAD_TEST_SKIP_POSTMERGE") == "" {
 			pm, err := postMergeOptions(deps, 0)
@@ -1080,7 +1080,7 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 			PR:                prNumber,
 			Merge:             true,
 			Close:             true,
-			OverrideGuardrail: true,
+			OverrideGuardrail: overrideGuardrail,
 			LedgerPath:        ledger.Path(deps.stateFile()),
 			Git:               deps.gitRunner(),
 			WorkDir:           cwd,
@@ -1092,7 +1092,10 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		if res.Message != "" {
 			return res.Message, nil
 		}
-		return fmt.Sprintf("Merged #%d (guardrail overridden)", number), nil
+		if overrideGuardrail {
+			return fmt.Sprintf("Merged #%d (guardrail overridden)", number), nil
+		}
+		return fmt.Sprintf("Merged #%d", number), nil
 	}
 
 	keys := os.Getenv("LEAD_TEST_INBOX_KEYS")
@@ -2268,9 +2271,9 @@ func runDoctor(cmd *cobra.Command, deps Deps, info VersionInfo) error {
 	shellFlag, _ := flags.GetString("shell")
 
 	rep := doctor.Run(doctor.Deps{
-		Gh: deps.gh(), Home: deps.home(), Shell: shellFlag,
+		Gh: deps.gh(), LookPath: deps.LookPath, Home: deps.home(), Shell: shellFlag,
 		Version: info.Version, Offline: offline, Repo: deps.repoSlug(),
-		Root: deps.repoRoot(),
+		Root: deps.repoRoot(), StateDir: filepath.Dir(deps.stateFile()),
 		GenCompletion: func(shell string) (string, error) {
 			return genCompletion(cmd.Root(), shell)
 		},
@@ -2902,8 +2905,13 @@ func runScenarioRun(cmd *cobra.Command, deps Deps, raw string) error {
 	return nil
 }
 
+type worktreePruner interface {
+	WorktreePrune(repoDir string) error
+}
+
 // runClean implements `lead clean <number>`: safely remove the recorded
-// worktree (guarded by the git adapter) and delete the state record.
+// worktree (guarded by the git adapter, or prune metadata if the directory
+// is already gone), clear any landing state, and delete the state record.
 // Missing records or already-gone worktrees succeed (idempotent).
 func runClean(cmd *cobra.Command, deps Deps, raw string) error {
 	number, err := strconv.Atoi(raw)
@@ -2911,24 +2919,47 @@ func runClean(cmd *cobra.Command, deps Deps, raw string) error {
 		return fmt.Errorf("invalid issue number %q", raw)
 	}
 	part, _ := cmd.Flags().GetString("part")
-	store := &state.Store{Path: deps.stateFile()}
+	stateFile := deps.stateFile()
+	stateDir := filepath.Dir(stateFile)
+	store := &state.Store{Path: stateFile}
 	w, ok, err := store.Get(number, part)
 	if err != nil {
 		return err
 	}
+	_, landingStatErr := os.Stat(landing.Path(stateDir, number))
+	hasLanding := landingStatErr == nil
+	if hasLanding {
+		if err := landing.Clear(stateDir, number); err != nil {
+			return fmt.Errorf("clean #%d: %w", number, err)
+		}
+	}
 	if !ok {
-		fmt.Fprintf(cmd.OutOrStdout(), "no workflow for #%d (nothing to do)\n", number)
+		if hasLanding {
+			fmt.Fprintf(cmd.OutOrStdout(), "cleaned #%d (landing)\n", number)
+		} else {
+			fmt.Fprintf(cmd.OutOrStdout(), "no workflow for #%d (nothing to do)\n", number)
+		}
 		return nil
 	}
 	if w.Worktree != "" {
+		g := deps.gitRunner()
 		if _, statErr := os.Stat(w.Worktree); statErr == nil {
-			g := deps.gitRunner()
 			repoRoot, rootErr := g.RepoRoot(w.Worktree)
 			if rootErr != nil {
 				return fmt.Errorf("clean #%d: %w", number, rootErr)
 			}
 			if rmErr := g.WorktreeRemove(repoRoot, w.Worktree, false); rmErr != nil {
 				return fmt.Errorf("clean #%d: %w", number, rmErr)
+			}
+		} else if os.IsNotExist(statErr) {
+			if pruner, ok := g.(worktreePruner); ok {
+				if cwd, derr := deps.workDir(); derr == nil {
+					if repoRoot, rootErr := g.RepoRoot(cwd); rootErr == nil {
+						if pruneErr := pruner.WorktreePrune(repoRoot); pruneErr != nil {
+							return fmt.Errorf("clean #%d: %w", number, pruneErr)
+						}
+					}
+				}
 			}
 		}
 	}

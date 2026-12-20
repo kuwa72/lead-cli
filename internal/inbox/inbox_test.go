@@ -2074,21 +2074,83 @@ func TestKeyA_FreezesScenarioFromBody(t *testing.T) {
 	}
 }
 
-// issue #307: pressing a on a Blocked issue runs OverrideBlocked when configured.
+// issue #307 / #346: pressing a on a Blocked issue runs OverrideBlocked with
+// overrideGuardrail=true only when guardrail-stopped, and false otherwise.
 func TestKeyA_OnBlockedRunsOverrideBlocked(t *testing.T) {
 	_, _, m := newFixture(t)
+	if err := m.opts.Store.Upsert(state.Workflow{
+		Issue: 9, Status: state.StatusBlocked, Agent: "claude", Attempts: 3,
+		LogPath: "/logs/issue-9.log", Branch: "issue/9-stuck",
+		PullRequests: []state.PRRef{{Number: 11, Status: "open"}},
+		LastError:    "CI passed for PR #11, but it touches protected files (AGENTS.md). A human must run with --override-guardrail to merge.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m = press(t, m, "R")
 	var calledIssue, calledPR int
-	m.opts.OverrideBlocked = func(_ context.Context, number int, prNumber int) (string, error) {
+	var gotOverride bool
+	m.opts.OverrideBlocked = func(_ context.Context, number int, prNumber int, overrideGuardrail bool) (string, error) {
 		calledIssue = number
 		calledPR = prNumber
+		gotOverride = overrideGuardrail
 		return fmt.Sprintf("Merged #%d (guardrail overridden)", number), nil
 	}
 	m = press(t, m, "j", "j", "j", "a") // cursor on blocked #9 (PR #11)
-	if calledIssue != 9 || calledPR != 11 {
-		t.Errorf("OverrideBlocked called with (%d, %d), want (9, 11)", calledIssue, calledPR)
+	if calledIssue != 9 || calledPR != 11 || !gotOverride {
+		t.Errorf("OverrideBlocked called with (%d, %d, %v), want (9, 11, true)", calledIssue, calledPR, gotOverride)
 	}
 	if !strings.Contains(m.View(), "Merged #9") {
 		t.Errorf("view should report guardrail override merge, got:\n%s", m.View())
+	}
+}
+
+func TestKeyA_OnBlockedNonGuardrailSetsOverrideGuardrailFalse(t *testing.T) {
+	_, _, m := newFixture(t)
+	if err := m.opts.Store.Upsert(state.Workflow{
+		Issue: 9, Status: state.StatusBlocked, Agent: "claude", Attempts: 3,
+		LogPath: "/logs/issue-9.log", Branch: "issue/9-stuck",
+		PullRequests: []state.PRRef{{Number: 11, Status: "open"}},
+		LastError:    "PR #11: failing checks: test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m = press(t, m, "R")
+	var calledIssue, calledPR int
+	gotOverride := true
+	m.opts.OverrideBlocked = func(_ context.Context, number int, prNumber int, overrideGuardrail bool) (string, error) {
+		calledIssue = number
+		calledPR = prNumber
+		gotOverride = overrideGuardrail
+		return fmt.Sprintf("Merged #%d", number), nil
+	}
+	m = press(t, m, "j", "j", "j", "a") // cursor on blocked #9 (PR #11)
+	if calledIssue != 9 || calledPR != 11 || gotOverride {
+		t.Errorf("OverrideBlocked called with (%d, %d, %v), want (9, 11, false)", calledIssue, calledPR, gotOverride)
+	}
+}
+
+func TestKeyA_OnBlockedWithGuardrailLabelSetsOverrideGuardrailTrue(t *testing.T) {
+	gh, _, m := newFixture(t)
+	iss := gh.Issues[9]
+	iss.Labels = []string{"blocked", "guardrail"}
+	gh.Issues[9] = iss
+	var gotOverride bool
+	m.opts.OverrideBlocked = func(_ context.Context, number int, prNumber int, overrideGuardrail bool) (string, error) {
+		gotOverride = overrideGuardrail
+		return fmt.Sprintf("Merged #%d (guardrail overridden)", number), nil
+	}
+	m = press(t, m, "j", "j", "j", "a")
+	if !gotOverride {
+		t.Errorf("OverrideBlocked overrideGuardrail = false for guardrail label, want true")
+	}
+}
+
+func TestViewHelp_DescribesApproveForBlockedAndGuardrail(t *testing.T) {
+	_, _, m := newFixture(t)
+	m = press(t, m, "?")
+	v := m.View()
+	if !strings.Contains(v, "blocked") || !strings.Contains(v, "guardrail") {
+		t.Errorf("help view should describe [a] for blocked/guardrail, got:\n%s", v)
 	}
 }
 

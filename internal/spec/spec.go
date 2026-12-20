@@ -782,7 +782,7 @@ type ExecRunner struct {
 	// MaxRuntime caps the whole run. Zero disables the wall-clock check.
 	MaxRuntime time.Duration
 	// Fallbacks lists fallback agent names to try sequentially when the
-	// running agent fails with a quota or rate-limit error (issue #337).
+	// running agent fails with a quota, rate-limit, or auth error (issue #337, #346).
 	Fallbacks []string
 }
 
@@ -807,7 +807,7 @@ func (e *ExecRunner) Run(ctx context.Context, dir string, argv []string, logPath
 			return out, err
 		}
 		excerpt := string(out) + "\n" + readLogSince(logPath, startOffset, 16<<10)
-		if !agent.IsQuotaError(err, excerpt) {
+		if !agent.IsFailoverError(err.Error() + "\n" + excerpt) {
 			return out, err
 		}
 		nextArgv, herr := agent.HeadlessArgv(fallbacks[idx], prompt)

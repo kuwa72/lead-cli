@@ -157,27 +157,38 @@ func Start(ctx context.Context, g GitRunner, store *state.Store, opts StartOptio
 		AgentMode:  opts.AgentMode,
 	}
 	if ok {
-		if err := state.CheckTransition(existing.Status, state.StatusInProgress); err != nil && existing.Status != state.StatusInProgress {
-			return StartResult{}, fmt.Errorf("work #%d: %w", number, err)
+		reinit := (existing.Status == state.StatusCompleted || existing.Status == state.StatusClosed) && strings.EqualFold(opts.Issue.State, "OPEN")
+		if reinit {
+			w.Status = state.StatusInProgress
+			if worktree == "" {
+				w.Worktree = existing.Worktree
+			}
+			if opts.AgentMode == "" {
+				w.AgentMode = existing.AgentMode
+			}
+		} else {
+			if err := state.CheckTransition(existing.Status, state.StatusInProgress); err != nil && existing.Status != state.StatusInProgress {
+				return StartResult{}, fmt.Errorf("work #%d: %w", number, err)
+			}
+			w.Status = existing.Status
+			if worktree == "" {
+				w.Worktree = existing.Worktree
+			}
+			w.PullRequests = existing.PullRequests
+			w.MergePolicy = existing.MergePolicy
+			w.PolicyReason = existing.PolicyReason
+			w.Artifacts = existing.Artifacts
+			w.Agent = existing.Agent
+			if opts.AgentMode == "" {
+				w.AgentMode = existing.AgentMode
+			}
+			w.Attempts = existing.Attempts
+			w.ConflictAttempts = existing.ConflictAttempts
+			w.ConflictPending = existing.ConflictPending
+			w.LastError = existing.LastError
+			w.PID = existing.PID
+			w.LogPath = existing.LogPath
 		}
-		w.Status = existing.Status
-		if worktree == "" {
-			w.Worktree = existing.Worktree
-		}
-		w.PullRequests = existing.PullRequests
-		w.MergePolicy = existing.MergePolicy
-		w.PolicyReason = existing.PolicyReason
-		w.Artifacts = existing.Artifacts
-		w.Agent = existing.Agent
-		if opts.AgentMode == "" {
-			w.AgentMode = existing.AgentMode
-		}
-		w.Attempts = existing.Attempts
-		w.ConflictAttempts = existing.ConflictAttempts
-		w.ConflictPending = existing.ConflictPending
-		w.LastError = existing.LastError
-		w.PID = existing.PID
-		w.LogPath = existing.LogPath
 	}
 	if err := store.Upsert(w); err != nil {
 		return StartResult{}, fmt.Errorf("work #%d: %w", number, err)

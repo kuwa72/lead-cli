@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kuwa72/lead-cli/internal/adapters/git"
+	"github.com/kuwa72/lead-cli/internal/landing"
 	"github.com/kuwa72/lead-cli/internal/ledger"
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/scenario"
@@ -2339,6 +2340,221 @@ func TestLoop_CancelExitsCleanlyWithoutGoroutineLeak(t *testing.T) {
 	})
 	if l.count() != 2 {
 		t.Errorf("launch count = %d, want 2 (#3 must not start after cancel)", l.count())
+	}
+}
+
+func TestOnce_OutcomeErrorIncrementsAttemptsAndBlocksAtMaxAttempts(t *testing.T) {
+	d, gh, _, l := newFixture(t, 7)
+	d.Opts.MaxAttempts = 2
+	// Simulate pre-launch launcher.Start error (e.g. missing binary / exec failure)
+	errLauncher := &failingStartLauncher{err: errors.New("exec: claude: not found")}
+	d.Launcher = errLauncher
+
+	// Pass 1: OutcomeError, Attempts=1, stays ready
+	rep1, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #1: %v", err)
+	}
+	if len(rep1.Results) != 1 || rep1.Results[0].Outcome != OutcomeError || rep1.Results[0].Attempts != 1 {
+		t.Fatalf("Once #1 results = %+v, want OutcomeError Attempts=1", rep1.Results)
+	}
+	w1, ok, err := d.Store.Get(7, "")
+	if err != nil || !ok || w1.Attempts != 1 {
+		t.Fatalf("store after pass 1 = (%+v, ok=%v, err=%v), want Attempts=1", w1, ok, err)
+	}
+	if len(gh.AddedLabels) != 0 {
+		t.Fatalf("unexpected blocked label on attempt 1: %+v", gh.AddedLabels)
+	}
+
+	// Pass 2: reaches MaxAttempts -> swaps ready->blocked, posts comment, OutcomeBlocked
+	rep2, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #2: %v", err)
+	}
+	if len(rep2.Results) != 1 || rep2.Results[0].Outcome != OutcomeBlocked || rep2.Results[0].Attempts != 2 {
+		t.Fatalf("Once #2 results = %+v, want OutcomeBlocked Attempts=2", rep2.Results)
+	}
+	if len(gh.RemovedLabels) != 1 || gh.RemovedLabels[0].Label != "ready" {
+		t.Errorf("RemovedLabels = %+v, want ready removed", gh.RemovedLabels)
+	}
+	if len(gh.AddedLabels) != 1 || gh.AddedLabels[0].Label != "blocked" {
+		t.Errorf("AddedLabels = %+v, want blocked added", gh.AddedLabels)
+	}
+	if len(gh.Comments) != 1 {
+		t.Errorf("Comments = %+v, want block reason comment", gh.Comments)
+	}
+	w2, _, _ := d.Store.Get(7, "")
+	if w2.Status != state.StatusBlocked {
+		t.Errorf("store Status = %s, want %s", w2.Status, state.StatusBlocked)
+	}
+	_ = l
+}
+
+func TestOnce_PreStartOutcomeErrorIncrementsAttemptsAndBlocks(t *testing.T) {
+	d, gh, _, _ := newFixture(t, 7)
+	d.Opts.MaxAttempts = 2
+	// Simulate scenario.EnsureFromIssue failure before workflow.Start creates a record.
+	iss := gh.Issues[7]
+	iss.Body = "## シナリオ\n- invalid without numbered step\n"
+	gh.Issues[7] = iss
+	// Also test View error path when Gh.View fails on a separate issue or workflow.Start fails:
+	// First check with View error (no store record yet) for MaxAttempts=2.
+	d.Gh = &viewFailGhClient{FakeGhClient: gh, failIssue: 7, err: errors.New("gh view boom")}
+
+	rep1, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #1: %v", err)
+	}
+	if len(rep1.Results) != 1 || rep1.Results[0].Outcome != OutcomeError || rep1.Results[0].Attempts != 1 {
+		t.Fatalf("Once #1 = %+v, want OutcomeError Attempts=1", rep1.Results)
+	}
+	rep2, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once #2: %v", err)
+	}
+	if len(rep2.Results) != 1 || rep2.Results[0].Outcome != OutcomeBlocked || rep2.Results[0].Attempts != 2 {
+		t.Fatalf("Once #2 = %+v, want OutcomeBlocked Attempts=2", rep2.Results)
+	}
+	if len(gh.AddedLabels) != 1 || gh.AddedLabels[0].Label != "blocked" {
+		t.Errorf("AddedLabels = %+v, want blocked added", gh.AddedLabels)
+	}
+}
+
+type failingStartLauncher struct {
+	err error
+}
+
+func (f *failingStartLauncher) Start(ctx context.Context, dir string, argv []string, logPath string) (Process, error) {
+	return nil, f.err
+}
+
+type viewFailGhClient struct {
+	*testutil.FakeGhClient
+	failIssue int
+	err       error
+}
+
+func (v *viewFailGhClient) View(ctx context.Context, number int) (ports.Issue, error) {
+	if number == v.failIssue {
+		return ports.Issue{}, v.err
+	}
+	return v.FakeGhClient.View(ctx, number)
+}
+
+func TestOnce_StaleCompletedOpenReadyIssueReinitializesAndCompletes(t *testing.T) {
+	d, gh, _, l := newFixture(t, 7)
+	if err := d.Store.Upsert(state.Workflow{
+		Repository: "o/r",
+		Issue:      7,
+		Mode:       state.ModeImplement,
+		Branch:     "issue/7-dispatch-me",
+		Status:     state.StatusCompleted,
+		LastError:  "old stale error",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	l.OnWait = func(c launchCall) error {
+		iss := gh.Issues[7]
+		iss.State = "CLOSED"
+		gh.Issues[7] = iss
+		return nil
+	}
+
+	rep, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once: %v", err)
+	}
+	if len(rep.Results) != 1 || rep.Results[0].Outcome != OutcomeCompleted {
+		t.Fatalf("results = %+v, want OutcomeCompleted for open ready issue with stale completed state", rep.Results)
+	}
+	if len(l.Calls) != 1 {
+		t.Errorf("launch calls = %d, want 1", len(l.Calls))
+	}
+}
+
+func TestOnce_AuthErrorFailsOverToFallbackAgentWithoutBurningAttempts(t *testing.T) {
+	d, gh, _, l := newFixture(t, 7)
+	d.Opts.Agent = "claude"
+	d.Opts.FallbackAgents = []string{"codex"}
+	d.Opts.MaxAttempts = 1
+
+	l.OnWait = func(c launchCall) error {
+		if c.Argv[0] == "claude" {
+			_ = os.WriteFile(c.LogPath, []byte("401 Unauthorized: Invalid 'Authorization' header\n"), 0o644)
+			return errors.New("exit status 1")
+		}
+		iss := gh.Issues[7]
+		iss.State = "CLOSED"
+		gh.Issues[7] = iss
+		return nil
+	}
+
+	rep, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once: %v", err)
+	}
+	if len(rep.Results) != 1 || rep.Results[0].Outcome != OutcomeCompleted {
+		t.Fatalf("results = %+v, want OutcomeCompleted after auth failover to codex", rep.Results)
+	}
+	if rep.Results[0].Attempts != 0 {
+		t.Errorf("Attempts = %d, want 0", rep.Results[0].Attempts)
+	}
+	if len(l.Calls) != 2 || l.Calls[0].Argv[0] != "claude" || l.Calls[1].Argv[0] != "codex" {
+		t.Errorf("launch calls = %+v, want [claude, codex]", l.Calls)
+	}
+}
+
+func TestOnce_AuthErrorRecordedInLedgerWhenNoFallback(t *testing.T) {
+	d, _, _, l := newFixture(t, 7)
+	d.Opts.Agent = "claude"
+	d.Opts.MaxAttempts = 1
+	d.Opts.LedgerPath = filepath.Join(t.TempDir(), "runs.jsonl")
+
+	l.OnWait = func(c launchCall) error {
+		_ = os.WriteFile(c.LogPath, []byte("OAuth session expired\n"), 0o644)
+		return errors.New("exit status 1")
+	}
+
+	rep, err := d.Once(context.Background())
+	if err != nil {
+		t.Fatalf("Once: %v", err)
+	}
+	if len(rep.Results) != 1 || rep.Results[0].Outcome != OutcomeBlocked {
+		t.Fatalf("results = %+v, want OutcomeBlocked", rep.Results)
+	}
+	recs, err := ledger.Read(d.Opts.LedgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || recs[0].FailureReason != ledger.FailureAuthError {
+		t.Errorf("ledger records = %+v, want FailureReason=%q", recs, ledger.FailureAuthError)
+	}
+}
+
+func TestStop_WithLandingAndZeroPIDClearsLanding(t *testing.T) {
+	d, gh, _, _ := newFixture(t)
+	gh.Issues[7] = ports.Issue{Number: 7, Title: "work", Body: "body", State: "OPEN"}
+	if err := d.Store.Upsert(state.Workflow{
+		Issue: 7, Repository: "o/r", Branch: "issue/7-t", Status: state.StatusInProgress, PID: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Dir(d.Store.Path)
+	if err := landing.Write(stateDir, landing.State{Issue: 7, PR: 12, Stage: landing.StageCI, PID: 999999}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.Stop(context.Background(), 7); err != nil {
+		t.Fatalf("Stop with landing and PID=0: %v", err)
+	}
+	if _, statErr := os.Stat(landing.Path(stateDir, 7)); !os.IsNotExist(statErr) {
+		t.Errorf("landing/7.json still exists after Stop: %v", statErr)
+	}
+	if _, ok, _ := d.Store.Get(7, ""); ok {
+		t.Error("workflow #7 still in store after Stop")
+	}
+	if len(gh.Comments) != 1 || gh.Comments[0].Number != 7 {
+		t.Errorf("comments = %+v, want interruption comment on #7", gh.Comments)
 	}
 }
 

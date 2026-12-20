@@ -331,6 +331,13 @@ func (r *Runner) WorktreeRemove(repoDir, path string, force bool) error {
 	return err
 }
 
+// WorktreePrune removes stale administrative metadata for worktrees whose
+// working directories have already been deleted.
+func (r *Runner) WorktreePrune(repoDir string) error {
+	_, err := r.run(context.Background(), repoDir, "worktree", "prune")
+	return err
+}
+
 // Revert creates a revert commit for sha in dir. A merge commit needs a
 // mainline parent, so retry with -m 1 when the plain revert refuses
 // (squash merges stay single-parent and take the first path).

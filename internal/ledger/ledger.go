@@ -47,6 +47,7 @@ const (
 	FailureStallTimeout    = "stall_timeout"
 	FailureThrashingLoop   = "thrashing_loop"
 	FailureRateLimit       = "rate_limit"
+	FailureAuthError       = "auth_error"
 	FailureGuardrail       = "guardrail"
 	FailureAgentError      = "agent_error"
 	FailurePostMergeRevert = "postmerge_revert"
@@ -116,6 +117,14 @@ func ClassifyFailure(outcome string, errMsg string) string {
 		"http 429", "status 429", " 429", "429 ",
 	):
 		return FailureRateLimit
+	case containsAny(lower,
+		"401 unauthorized", "http 401", "status 401", "status: 401",
+		"oauth session expired", "invalid 'authorization' header", "invalid authorization header",
+		"authentication failed", "authentication_error",
+		"invalid_api_key", "invalid api key",
+		"not logged in", "login required", "please log in", "re-authenticate",
+	):
+		return FailureAuthError
 	case strings.Contains(lower, "scenarios=error") ||
 		strings.Contains(lower, "scenario harness failed") ||
 		strings.Contains(lower, "scenario_error"):
@@ -513,6 +522,7 @@ func Suggest(s Stats) []Suggestion {
 		{FailureStallTimeout, "stall_timeout", "Review `stall_timeout` / `max_runtime` in inbox-config.json or split oversized issues into smaller tasks."},
 		{FailureThrashingLoop, "thrashing_loop", "Inspect repeated error patterns in agent logs and add missing test fixtures, setup scripts, or AGENTS.md guidance."},
 		{FailureRateLimit, "rate_limit", "Configure `fallback_agents` in inbox-config.json or reduce `--parallel` to avoid API quota exhaustion."},
+		{FailureAuthError, "auth_error", "Refresh expired agent credentials/OAuth login and configure `agents.fallbacks` in inbox-config.json."},
 		{FailureReviewNeedsWork, "review_needs_work", "Align implementation prompts/AGENTS.md with review standards and require local `./test/run-tests.sh` before PR creation."},
 		{FailureCIFail, "ci_fail", "Ensure agents run the full local test/lint suite matching CI before opening or updating PRs."},
 		{FailureGuardrail, "guardrail", "Keep protected files (`AGENTS.md`, `.agents/`) out of automated agent scope unless explicitly required."},

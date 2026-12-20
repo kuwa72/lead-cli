@@ -15,6 +15,7 @@ import (
 
 	"github.com/kuwa72/lead-cli/internal/dispatch"
 	"github.com/kuwa72/lead-cli/internal/landing"
+	"github.com/kuwa72/lead-cli/internal/ledger"
 	"github.com/kuwa72/lead-cli/internal/logtail"
 	"github.com/kuwa72/lead-cli/internal/notify"
 	"github.com/kuwa72/lead-cli/internal/ports"
@@ -51,8 +52,10 @@ type Options struct {
 	// human reply (t key, issue #307). Nil leaves t as a plain comment.
 	Redraft func(ctx context.Context, instruction string, number int) (string, error)
 	// OverrideBlocked merges a guardrail-stopped or blocked PR when the human
-	// presses a on a Blocked item (issue #307). Nil disables a on Blocked.
-	OverrideBlocked func(ctx context.Context, number int, prNumber int) (string, error)
+	// presses a on a Blocked item (issue #307, #346). overrideGuardrail is
+	// true only when the issue was stopped by a protected-file guardrail.
+	// Nil disables a on Blocked.
+	OverrideBlocked func(ctx context.Context, number int, prNumber int, overrideGuardrail bool) (string, error)
 	// Stop terminates the running agent for an issue and returns a human
 	// summary (`lead stop`, issue #185). Nil disables d.
 	Stop func(ctx context.Context, number int) (string, error)
@@ -1141,8 +1144,31 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.pendingOps[it.Number] = true
 			number, prNum := it.Number, it.PRNumber
 			override := m.opts.OverrideBlocked
+			overrideGuardrail := m.isGuardrailBlocked(it)
 			return m, func() tea.Msg {
-				status, err := override(context.Background(), number, prNum)
+				ctx := context.Background()
+				if !overrideGuardrail && gh != nil {
+					if iss, err := gh.View(ctx, number); err == nil {
+						if iss.BlockedReason == "" {
+							iss.BlockedReason = extractBlockedReason(iss.Body)
+						}
+						if isGuardrailIssue(iss) {
+							overrideGuardrail = true
+						}
+					}
+					if !overrideGuardrail {
+						if comments, err := gh.IssueComments(ctx, number); err == nil {
+							for _, c := range comments {
+								if strings.Contains(c.Body, "--override-guardrail") ||
+									strings.Contains(strings.ToLower(c.Body), "touches protected files") {
+									overrideGuardrail = true
+									break
+								}
+							}
+						}
+					}
+				}
+				status, err := override(ctx, number, prNum, overrideGuardrail)
 				return doneMsg{status: status, err: err, refresh: true, number: number}
 			}
 		}
@@ -2164,7 +2190,7 @@ func (m Model) viewHelp() string {
 		"  [Enter/space/→/l] Toggle section or open selected issue",
 		"",
 		"Issue actions",
-		"  [a] Approve           needs-review issues only",
+		"  [a] Approve           needs-review/backlog, or finish blocked (guardrail override only when guardrail-stopped)",
 		"  [e] Edit then approve needs-review issues only",
 		"  [t] Reply / comment   any issue",
 		"  [x] Reject / close    any issue with optional reason",
@@ -2277,4 +2303,30 @@ func (m Model) notifyItem(kind string, it Item) {
 		}
 	}
 	_ = m.opts.Notifier.Notify(title, msg)
+}
+
+func isGuardrailText(s string) bool {
+	return s != "" && ledger.ClassifyFailure(ledger.OutcomeBlocked, s) == ledger.FailureGuardrail
+}
+
+func isGuardrailIssue(iss ports.Issue) bool {
+	if isGuardrailText(iss.BlockedReason) {
+		return true
+	}
+	for _, lbl := range iss.Labels {
+		if strings.Contains(strings.ToLower(lbl), "guardrail") {
+			return true
+		}
+	}
+	return false
+}
+
+func (m Model) isGuardrailBlocked(it Item) bool {
+	if it.PolicyReason != "" || isGuardrailText(it.LastError) {
+		return true
+	}
+	if m.detail.Number == it.Number && isGuardrailIssue(m.detail) {
+		return true
+	}
+	return false
 }

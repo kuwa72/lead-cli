@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kuwa72/lead-cli/internal/adapters/git"
+	"github.com/kuwa72/lead-cli/internal/landing"
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/projinit"
 	"github.com/kuwa72/lead-cli/internal/state"
@@ -313,6 +314,31 @@ func TestStopWithoutRecordFails(t *testing.T) {
 	}
 	if _, err := runLeadCmd(t, deps, "stop", "bogus"); err == nil {
 		t.Error("lead stop bogus = nil error, want failure")
+	}
+}
+
+func TestStop_WithLandingAndZeroPIDViaCLI(t *testing.T) {
+	gh := &testutil.FakeGhClient{Issues: map[int]ports.Issue{
+		7: {Number: 7, Title: "w", Body: "b", State: "OPEN"},
+	}}
+	root := t.TempDir()
+	stateFile := filepath.Join(t.TempDir(), "workflows.json")
+	stateDir := filepath.Dir(stateFile)
+	if err := landing.Write(stateDir, landing.State{Issue: 7, PR: 11, Stage: landing.StageReview, PID: 999999}); err != nil {
+		t.Fatal(err)
+	}
+	deps := Deps{
+		Gh:        gh,
+		Git:       &fakeGitRunner{root: root, origin: "https://github.com/o/r.git"},
+		WorkDir:   root,
+		StateFile: stateFile,
+	}
+	out, err := runLeadCmd(t, deps, "stop", "7")
+	if err != nil {
+		t.Fatalf("lead stop 7 with landing: %v\n%s", err, out)
+	}
+	if _, statErr := os.Stat(landing.Path(stateDir, 7)); !os.IsNotExist(statErr) {
+		t.Errorf("landing/7.json still present after stop: %v", statErr)
 	}
 }
 

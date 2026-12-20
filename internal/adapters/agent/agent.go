@@ -284,3 +284,37 @@ func IsQuotaError(waitErr error, logExcerpt string) bool {
 	}
 	return false
 }
+
+// IsAuthError reports whether text indicates an authentication or session
+// expiration error (401 Unauthorized, expired OAuth session, missing login).
+func IsAuthError(text string) bool {
+	lower := strings.ToLower(text)
+	for _, kw := range []string{
+		"401 unauthorized",
+		"http 401",
+		"status 401",
+		"status: 401",
+		"oauth session expired",
+		"invalid 'authorization' header",
+		"invalid authorization header",
+		"authentication failed",
+		"authentication_error",
+		"invalid_api_key",
+		"invalid api key",
+		"not logged in",
+		"login required",
+		"please log in",
+		"re-authenticate",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsFailoverError reports whether text indicates a provider-side quota or
+// authentication error where failing over to a fallback agent can recover.
+func IsFailoverError(text string) bool {
+	return IsQuotaError(nil, text) || IsAuthError(text)
+}
