@@ -11,10 +11,79 @@ package finish
 
 import (
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/kuwa72/lead-cli/internal/state"
 )
+
+// Default blast-radius limits for unattended auto-merge (issue #347).
+const (
+	DefaultMaxAutoMergeFiles = 30
+	DefaultMaxAutoMergeLines = 2000
+)
+
+// DefaultHighRiskPaths lists file/path patterns that downgrade PolicyAuto to
+// a human pause unless --override-guardrail is passed (issue #347).
+var DefaultHighRiskPaths = []string{
+	"*auth*",
+	"*migration*",
+	"*secret*",
+	"*.tf",
+	"Dockerfile*",
+	".goreleaser*",
+}
+
+// HighRiskFiles returns the subset of files matching DefaultHighRiskPaths or
+// extra, preserving input order.
+func HighRiskFiles(files []string, extra []string) []string {
+	var hit []string
+	for _, f := range files {
+		if isHighRiskPath(f, DefaultHighRiskPaths) || isHighRiskPath(f, extra) {
+			hit = append(hit, f)
+		}
+	}
+	return hit
+}
+
+func isHighRiskPath(file string, patterns []string) bool {
+	for _, p := range patterns {
+		if matchRiskPattern(file, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchRiskPattern(file, pattern string) bool {
+	f := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(filepath.ToSlash(file)), "./"))
+	p := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(filepath.ToSlash(pattern)), "./"))
+	if f == "" || p == "" {
+		return false
+	}
+	if strings.HasSuffix(p, "/") {
+		return strings.HasPrefix(f, p) || strings.Contains("/"+f, "/"+p)
+	}
+	if strings.Contains(p, "/") {
+		if ok, err := path.Match(p, f); err == nil && ok {
+			return true
+		}
+		if strings.HasSuffix(p, "/*") {
+			prefix := strings.TrimSuffix(p, "*")
+			return strings.HasPrefix(f, prefix)
+		}
+		return false
+	}
+	if ok, err := path.Match(p, path.Base(f)); err == nil && ok {
+		return true
+	}
+	for _, seg := range strings.Split(f, "/") {
+		if ok, err := path.Match(p, seg); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
 
 // ProtectedPaths are the project-convention files an unattended agent must
 // not merge changes to on its own (docs/rfc-inbox-ux.md §7 guardrail, §9).

@@ -89,3 +89,33 @@ func TestResolveInvalidFallsBackToConfirm(t *testing.T) {
 		}
 	}
 }
+
+func TestHighRiskFiles_DefaultAndExtraPatterns(t *testing.T) {
+	files := []string{
+		"internal/finish/finish.go",
+		"internal/auth/token.go",
+		"db/migrations/001_init.sql",
+		"config/secrets.yaml",
+		"infra/main.tf",
+		"deploy/Dockerfile.prod",
+		".goreleaser.yaml",
+		"payments/stripe.go",
+		"docs/rfc.md",
+	}
+	want := []string{
+		"internal/auth/token.go",
+		"db/migrations/001_init.sql",
+		"config/secrets.yaml",
+		"infra/main.tf",
+		"deploy/Dockerfile.prod",
+		".goreleaser.yaml",
+		"payments/stripe.go",
+	}
+	got := HighRiskFiles(files, []string{"payments/*"})
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("HighRiskFiles = %q, want %q", got, want)
+	}
+	if got := HighRiskFiles([]string{"internal/finish/finish.go", "docs/rfc.md"}, nil); got != nil {
+		t.Errorf("HighRiskFiles(plain) = %q, want nil", got)
+	}
+}

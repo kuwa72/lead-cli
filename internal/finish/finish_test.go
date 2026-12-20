@@ -1098,3 +1098,230 @@ func TestRun_ScenarioPRAutoRebasedEvenWithStaleHeadReadPausesForReReview(t *test
 	}
 }
 
+func TestRun_AutoMergePausesOnTamperingSignals(t *testing.T) {
+	path := t.TempDir() + "/wf.json"
+	seedWithPR(t, path, state.Workflow{})
+	fake := baseFake()
+	fake.Files = []string{"pkg/app_test.go"}
+	fake.PrDiffs = map[int]string{
+		7: strings.Join([]string{
+			"diff --git a/pkg/app_test.go b/pkg/app_test.go",
+			"--- a/pkg/app_test.go",
+			"+++ b/pkg/app_test.go",
+			"@@ -1,3 +1,2 @@",
+			" func TestX(t *testing.T) {",
+			"-	t.Fatal(\"boom\")",
+			" }",
+		}, "\n") + "\n",
+	}
+
+	res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+		Merge: true, Close: true, Timeout: time.Minute, Sleep: noSleep,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v, want clean pause", err)
+	}
+	if res.Merged || len(fake.MergeCalls) != 0 || !res.ChecksPassed {
+		t.Fatalf("Result = %+v merges=%v; want pause without merge", res, fake.MergeCalls)
+	}
+	if !strings.Contains(res.Message, "--override-guardrail") || !strings.Contains(res.Message, "pkg/app_test.go") {
+		t.Errorf("message = %q, want tampering explanation and override hint", res.Message)
+	}
+	if len(fake.Comments) != 1 || !strings.Contains(fake.Comments[0].Body, "pkg/app_test.go") {
+		t.Errorf("issue comments = %+v, want pause reason commented", fake.Comments)
+	}
+}
+
+func TestRun_AutoMergePausesOnHighRiskPath(t *testing.T) {
+	t.Run("default high risk path", func(t *testing.T) {
+		path := t.TempDir() + "/wf.json"
+		seedWithPR(t, path, state.Workflow{})
+		fake := baseFake()
+		fake.Files = []string{"internal/auth/session.go"}
+
+		res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+			Merge: true, Timeout: time.Minute, Sleep: noSleep,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Merged || len(fake.MergeCalls) != 0 {
+			t.Fatalf("merged high-risk PR: res=%+v merges=%v", res, fake.MergeCalls)
+		}
+		if !strings.Contains(res.Message, "internal/auth/session.go") || !strings.Contains(res.Message, "--override-guardrail") {
+			t.Errorf("message = %q, want high-risk file and override hint", res.Message)
+		}
+		if len(fake.Comments) != 1 {
+			t.Errorf("comments = %+v, want issue pause comment", fake.Comments)
+		}
+	})
+
+	t.Run("custom extra high risk path", func(t *testing.T) {
+		path := t.TempDir() + "/wf.json"
+		seedWithPR(t, path, state.Workflow{})
+		fake := baseFake()
+		fake.Files = []string{"billing/charge.go"}
+
+		res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+			Merge: true, Timeout: time.Minute, Sleep: noSleep, HighRiskPaths: []string{"billing/*"},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Merged || len(fake.MergeCalls) != 0 {
+			t.Fatalf("merged custom high-risk PR: res=%+v merges=%v", res, fake.MergeCalls)
+		}
+		if !strings.Contains(res.Message, "billing/charge.go") {
+			t.Errorf("message = %q, want billing/charge.go", res.Message)
+		}
+	})
+}
+
+func TestRun_AutoMergePausesOnBlastRadius(t *testing.T) {
+	t.Run("files exceed MaxAutoMergeFiles", func(t *testing.T) {
+		path := t.TempDir() + "/wf.json"
+		seedWithPR(t, path, state.Workflow{})
+		fake := baseFake()
+		fake.Files = []string{"a.go", "b.go", "c.go"}
+
+		res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+			Merge: true, Timeout: time.Minute, Sleep: noSleep, MaxAutoMergeFiles: 2,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Merged || len(fake.MergeCalls) != 0 {
+			t.Fatalf("merged oversized file-count PR: res=%+v", res)
+		}
+		if !strings.Contains(res.Message, "--override-guardrail") {
+			t.Errorf("message = %q, want override hint", res.Message)
+		}
+		if len(fake.Comments) != 1 {
+			t.Errorf("comments = %+v, want issue pause comment", fake.Comments)
+		}
+	})
+
+	t.Run("lines exceed MaxAutoMergeLines", func(t *testing.T) {
+		path := t.TempDir() + "/wf.json"
+		seedWithPR(t, path, state.Workflow{})
+		fake := baseFake()
+		fake.Files = []string{"a.go"}
+		fake.PrDiffs = map[int]string{
+			7: "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,6 @@\n+1\n+2\n+3\n+4\n+5\n+6\n",
+		}
+
+		res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+			Merge: true, Timeout: time.Minute, Sleep: noSleep, MaxAutoMergeLines: 5,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Merged || len(fake.MergeCalls) != 0 {
+			t.Fatalf("merged oversized line-count PR: res=%+v", res)
+		}
+		if len(fake.Comments) != 1 {
+			t.Errorf("comments = %+v, want issue pause comment", fake.Comments)
+		}
+	})
+
+	t.Run("within limits merges cleanly", func(t *testing.T) {
+		path := t.TempDir() + "/wf.json"
+		seedWithPR(t, path, state.Workflow{})
+		fake := baseFake()
+		fake.Files = []string{"a.go", "b.go"}
+		fake.PrDiffs = map[int]string{
+			7: "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,2 @@\n+1\n+2\ndiff --git a/b.go b/b.go\n--- a/b.go\n+++ b/b.go\n@@ -1,1 +1,2 @@\n+3\n+4\n",
+		}
+
+		res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+			Merge: true, Timeout: time.Minute, Sleep: noSleep, MaxAutoMergeFiles: 2, MaxAutoMergeLines: 5,
+		})
+		if err != nil || !res.Merged {
+			t.Fatalf("Run = %+v, %v; want merge within limits", res, err)
+		}
+	})
+}
+
+func TestRun_ZeroScenarioNeedsWorkWithBlockersPauses(t *testing.T) {
+	t.Run("0/0 needs-work with BLOCKERS section pauses", func(t *testing.T) {
+		path := t.TempDir() + "/wf.json"
+		seedWithPR(t, path, state.Workflow{})
+		fake := baseFake()
+		fake.PRThread = []ports.Comment{{
+			Body: "<!-- lead-review sha=" + testSHA + " verdict=needs-work scenarios=0/0 -->\nBLOCKERS: 1 | ADVISORIES: 0\n\n### BLOCKERS\n- sql injection\n",
+		}}
+
+		res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+			Merge: true, Timeout: time.Minute, Sleep: noSleep,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Merged || len(fake.MergeCalls) != 0 {
+			t.Fatalf("merged despite 0/0 needs-work with blocker: res=%+v", res)
+		}
+		if len(fake.Comments) != 1 {
+			t.Errorf("comments = %+v, want pause comment", fake.Comments)
+		}
+	})
+
+	t.Run("unset scenarios needs-work with BLOCKERS count pauses", func(t *testing.T) {
+		path := t.TempDir() + "/wf.json"
+		seedWithPR(t, path, state.Workflow{})
+		fake := baseFake()
+		fake.PRThread = []ports.Comment{{
+			Body: "<!-- lead-review sha=" + testSHA + " verdict=needs-work -->\nBLOCKERS: 2 | ADVISORIES: 1\n",
+		}}
+
+		res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+			Merge: true, Timeout: time.Minute, Sleep: noSleep,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Merged || len(fake.MergeCalls) != 0 {
+			t.Fatalf("merged despite unset-scenarios needs-work with blocker: res=%+v", res)
+		}
+	})
+
+	t.Run("0/0 needs-work with zero blockers still merges", func(t *testing.T) {
+		path := t.TempDir() + "/wf.json"
+		seedWithPR(t, path, state.Workflow{})
+		fake := baseFake()
+		fake.PRThread = []ports.Comment{{
+			Body: "<!-- lead-review sha=" + testSHA + " verdict=needs-work scenarios=0/0 -->\nBLOCKERS: 0 | ADVISORIES: 1\n\n### BLOCKERS\n- none\n\n### ADVISORIES\n- nit\n",
+		}}
+
+		res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+			Merge: true, Timeout: time.Minute, Sleep: noSleep,
+		})
+		if err != nil || !res.Merged {
+			t.Fatalf("Run = %+v, %v; want advisory needs-work without blockers to merge", res, err)
+		}
+	})
+}
+
+func TestRun_OverrideGuardrailBypassesRiskTieredGates(t *testing.T) {
+	path := t.TempDir() + "/wf.json"
+	seedWithPR(t, path, state.Workflow{})
+	fake := baseFake()
+	fake.Files = []string{"internal/auth/session.go", "pkg/app_test.go"}
+	fake.PrDiffs = map[int]string{
+		7: "diff --git a/pkg/app_test.go b/pkg/app_test.go\n--- a/pkg/app_test.go\n+++ b/pkg/app_test.go\n@@ -1,3 +1,2 @@\n-	t.Fatal(\"boom\")\n",
+	}
+	fake.PRThread = []ports.Comment{{
+		Body: "<!-- lead-review sha=" + testSHA + " verdict=needs-work scenarios=0/0 -->\nBLOCKERS: 1 | ADVISORIES: 0\n\n### BLOCKERS\n- critical\n",
+	}}
+
+	res, err := Run(context.Background(), fake, &state.Store{Path: path}, 36, Options{
+		Merge: true, OverrideGuardrail: true, Close: true, Timeout: time.Minute, Sleep: noSleep,
+		MaxAutoMergeFiles: 1, MaxAutoMergeLines: 1,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.Merged || len(fake.MergeCalls) != 1 {
+		t.Fatalf("Result = %+v merges=%v; --override-guardrail should bypass risk-tiered gates", res, fake.MergeCalls)
+	}
+}
+

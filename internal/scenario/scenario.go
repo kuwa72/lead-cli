@@ -52,6 +52,13 @@ var ErrWorktreePolluted = errors.New("scenario: worktree polluted during scenari
 // block the caller forever.
 const DefaultExecTimeout = 10 * time.Minute
 
+// EnvExecTimeout overrides DefaultExecTimeout when Options.ExecTimeout is unset.
+const EnvExecTimeout = "LEAD_SCENARIO_TIMEOUT"
+
+// DefaultMaxInfraRetries caps transient startup/timeout retries of the
+// generated run.sh script.
+const DefaultMaxInfraRetries = 1
+
 // Step is one numbered item under `## Steps`.
 type Step struct {
 	Number int
@@ -239,11 +246,12 @@ type StepResult struct {
 
 // Result is one scenario run. Missing verdicts count as fail.
 type Result struct {
-	Passed  int
-	Total   int
-	Steps   []StepResult
-	Output  string
-	LogPath string
+	Passed       int
+	Total        int
+	Steps        []StepResult
+	Output       string
+	LogPath      string
+	FlakyRetries int
 }
 
 // Score renders "passed/total" (0/0 when no scenario is configured).
@@ -263,8 +271,23 @@ type Options struct {
 	WorkDir      string // PR-head worktree to test
 	Agent        string
 	LogDir       string // prompt and agent log; required
-	// ExecTimeout caps the generated-test run. Zero = DefaultExecTimeout.
+	// ExecTimeout caps the generated-test run. Zero falls back to
+	// LEAD_SCENARIO_TIMEOUT, then DefaultExecTimeout.
 	ExecTimeout time.Duration
+	// MaxInfraRetries caps retries on transient infra/timeout errors when
+	// executing run.sh. Zero defaults to DefaultMaxInfraRetries; negative
+	// disables retries.
+	MaxInfraRetries int
+}
+
+func (o Options) maxInfraRetries() int {
+	if o.MaxInfraRetries < 0 {
+		return 0
+	}
+	if o.MaxInfraRetries == 0 {
+		return DefaultMaxInfraRetries
+	}
+	return o.MaxInfraRetries
 }
 
 // Runner wires the generator agent to a worktree.
@@ -353,38 +376,64 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		return Result{LogPath: logPath}, fmt.Errorf("scenario: agent produced no %s (log: %s)", runnerFile, logPath)
 	}
 	dest := filepath.Join(opts.WorkDir, workDirName)
-	if err := os.RemoveAll(dest); err != nil {
-		return Result{LogPath: logPath}, fmt.Errorf("scenario: clear %s: %w", dest, err)
-	}
 	// Register the cleanup before copying: a partial copy must not stay in
 	// the worktree (issue #276 review).
 	defer os.RemoveAll(dest)
-	if err := copyTree(outDir, dest); err != nil {
-		return Result{LogPath: logPath}, fmt.Errorf("scenario: copy generated tests: %w", err)
+
+	maxRetries := opts.maxInfraRetries()
+	timeout := execTimeout(opts.ExecTimeout)
+	var out []byte
+	var runErr error
+	var verdicts map[int]string
+	retries := 0
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if err := os.RemoveAll(dest); err != nil {
+			return Result{LogPath: logPath, FlakyRetries: retries}, fmt.Errorf("scenario: clear %s: %w", dest, err)
+		}
+		if err := copyTree(outDir, dest); err != nil {
+			return Result{LogPath: logPath, FlakyRetries: retries}, fmt.Errorf("scenario: copy generated tests: %w", err)
+		}
+
+		out, runErr = runRunner(ctx, opts.WorkDir, timeout)
+		_ = os.RemoveAll(dest)
+
+		var pollutionErr error
+		if isGit {
+			pollutionErr = checkAndCleanWorktree(opts.WorkDir, beforeStatus)
+		}
+		if ctx.Err() == context.Canceled {
+			return Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath, FlakyRetries: retries}, fmt.Errorf("scenario: interrupted: %w", ctx.Err())
+		}
+		if pollutionErr != nil {
+			// Worktree pollution must fail closed immediately without retrying.
+			return Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath, FlakyRetries: retries}, pollutionErr
+		}
+
+		verdicts = parseVerdicts(string(out))
+		isTimeout := errors.Is(runErr, context.DeadlineExceeded)
+		var exitErr *exec.ExitError
+		isNonExitErr := runErr != nil && !errors.As(runErr, &exitErr)
+		isZeroVerdictCrash := runErr != nil && len(verdicts) == 0
+
+		if isTimeout || isNonExitErr || isZeroVerdictCrash {
+			if attempt < maxRetries {
+				retries++
+				continue
+			}
+			if isTimeout {
+				return Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath, FlakyRetries: retries},
+					fmt.Errorf("scenario: generated tests timed out after %s", timeout)
+			}
+			if isNonExitErr {
+				return Result{LogPath: logPath, FlakyRetries: retries}, fmt.Errorf("scenario: run %s: %w", runnerFile, runErr)
+			}
+			return Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath, FlakyRetries: retries},
+				fmt.Errorf("scenario: %s exited without verdicts: %w", runnerFile, runErr)
+		}
+		break
 	}
 
-	out, runErr := runRunner(ctx, opts.WorkDir, opts.ExecTimeout)
-	_ = os.RemoveAll(dest)
-	var pollutionErr error
-	if isGit {
-		pollutionErr = checkAndCleanWorktree(opts.WorkDir, beforeStatus)
-	}
-	if ctx.Err() == context.Canceled {
-		return Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath}, fmt.Errorf("scenario: interrupted: %w", ctx.Err())
-	}
-	if errors.Is(runErr, context.DeadlineExceeded) {
-		return Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath}, fmt.Errorf("scenario: generated tests timed out after %s", execTimeout(opts.ExecTimeout))
-	}
-	if pollutionErr != nil {
-		return Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath}, pollutionErr
-	}
-	var exitErr *exec.ExitError
-	if runErr != nil && !errors.As(runErr, &exitErr) {
-		return Result{LogPath: logPath}, fmt.Errorf("scenario: run %s: %w", runnerFile, runErr)
-	}
-
-	res := Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath}
-	verdicts := parseVerdicts(string(out))
+	res := Result{Total: len(sc.Steps), Output: string(out), LogPath: logPath, FlakyRetries: retries}
 	for _, s := range sc.Steps {
 		v := verdicts[s.Number]
 		if v != VerdictPass {
@@ -399,10 +448,15 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 }
 
 func execTimeout(d time.Duration) time.Duration {
-	if d <= 0 {
-		return DefaultExecTimeout
+	if d > 0 {
+		return d
 	}
-	return d
+	if raw := strings.TrimSpace(os.Getenv(EnvExecTimeout)); raw != "" {
+		if parsed, err := time.ParseDuration(raw); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return DefaultExecTimeout
 }
 
 // gitStatusMap returns the `git status --porcelain` map (path -> XY status)
