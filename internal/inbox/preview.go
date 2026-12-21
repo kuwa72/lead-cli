@@ -56,6 +56,7 @@ func (m *Model) applySnapshot(s previewSnapshot) {
 	m.detailHasLogSummary = s.hasLogSummary
 	m.detailPrDiff = s.prDiff
 	m.detailPrDiffErr = s.prDiffErr
+	m.bumpDataRev()
 }
 
 // cacheSnapshot stores a snapshot so returning to the same issue is instant.
@@ -299,6 +300,7 @@ func (m *Model) loadPreviewForCurrent() tea.Cmd {
 		m.previewLoading = false
 		m.previewErr = nil
 		m.selectedIssue = 0
+		m.bumpDataRev()
 		return nil
 	}
 	it := *row.Item
@@ -341,6 +343,7 @@ func (m *Model) loadPreviewForCurrent() tea.Cmd {
 		m.previewOffset = 0
 		m.previewLoading = true
 		m.previewErr = nil
+		m.bumpDataRev()
 	}
 	return m.previewDelayCmd(it, req)
 }

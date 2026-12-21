@@ -210,8 +210,10 @@ type Model struct {
 	logOffset        int        // scroll offset for log view
 	logFollow        bool       // auto-follow latest lines in modeLog & 3:Log
 	logNewSincePause int        // count of new lines arrived while logFollow is paused
-	previewLogLines  int        // line count of last seen detailAgentLog for 3:Log delta tracking
-	caret            *caretSync // hardware-cursor target while modeInput/modeFilter renders (issue #160)
+	previewLogLines  int          // line count of last seen detailAgentLog for 3:Log delta tracking
+	dataRev          int          // monotonic revision bumped on data/state changes for renderCache
+	renderCache      *renderCache // memoizes previewContent + wrapCells across View() calls
+	caret            *caretSync   // hardware-cursor target while modeInput/modeFilter renders (issue #160)
 }
 
 // Messages.
@@ -327,6 +329,7 @@ func New(opts Options) Model {
 		issueCreation:    opts.IssueCreation,
 		notifyOff:        opts.NotifyDisabled,
 		logFollow:        true,
+		renderCache:      newRenderCache(),
 		caret:            &caretSync{},
 	}
 	if m.agent == "" {
@@ -696,6 +699,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loadErr = msg.err
 		m.conflictIssue = 0
 		m.repoOpenCount = msg.repoOpenCount
+		m.bumpDataRev()
 		if msg.err != nil && len(m.sections) > 0 {
 			m.addLog("Error: " + msg.err.Error())
 			cmd := m.setStatus("offline: " + msg.err.Error())
@@ -772,6 +776,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.number > 0 && msg.number == m.conflictIssue {
 			m.conflictIssue = 0
+			m.bumpDataRev()
 		}
 		cmd := m.setStatus(msg.status)
 		if msg.refresh {
@@ -804,10 +809,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.previewLoading = false
 		if msg.err != nil {
 			m.previewErr = msg.err
+			m.bumpDataRev()
 			return m, nil
 		}
 		m.previewErr = nil
 		m.applySnapshot(msg.snapshot)
+		m.bumpDataRev()
 		if msg.warn != "" {
 			// Do not memoize a fallback snapshot: the next selection should
 			// retry gh instead of pinning stale data for the whole TTL.
@@ -827,6 +834,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.conflictIssue = msg.issue.Number
 			m.detail = mergeIssue(m.detail, msg.issue)
+			m.bumpDataRev()
 			m.cacheSnapshot(msg.issue.Number, previewSnapshot{issue: m.detail})
 			m.status = "Conflict: Issue updated remotely — press [R] to reload"
 			return m, nil
@@ -888,6 +896,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) scrollPreviewBy(delta int) {
 	if delta < 0 && m.inspectorTab == inspectorTabLog && m.logFollow {
 		m.logFollow = false
+		m.bumpDataRev()
 		m.previewOffset = m.maxPreviewOffset()
 	}
 	m.previewOffset += delta
@@ -1240,6 +1249,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.conflictIssue = 0
 		m.loading = true
 		m.status = ""
+		m.bumpDataRev()
 		return m, m.loadCmd()
 	case "f", "G":
 		if m.inspectorTab == inspectorTabLog {
@@ -2152,15 +2162,29 @@ func (m Model) now() time.Time {
 	return time.Now()
 }
 
+func (m Model) isPlain() bool {
+	return m.theme != nil && (m.theme.Mode() == ModePlain || m.theme.Profile() == termenv.Ascii)
+}
+
 func (m Model) syncBadge() (text string, tok Token) {
+	plain := m.isPlain()
 	switch {
 	case m.loading:
+		if plain {
+			return "* syncing", TokenStatusInfo
+		}
 		return "⟳ syncing", TokenStatusInfo
 	case m.loadErr != nil && m.hasAnyItems():
 		return "! stale", TokenStatusWarning
 	case m.loadErr != nil:
+		if plain {
+			return "x error", TokenStatusError
+		}
 		return "✗ error", TokenStatusError
 	case !m.refreshedAt.IsZero():
+		if plain {
+			return "* live " + m.refreshedAt.Format("15:04"), TokenStatusSuccess
+		}
 		return "◉ live " + m.refreshedAt.Format("15:04"), TokenStatusSuccess
 	default:
 		return "", TokenFgSecondary
@@ -2174,6 +2198,15 @@ func (m Model) compactCounts() (parts []string, kinds []Kind) {
 		KindRunning:     "◦",
 		KindReady:       "✓",
 		KindMerged:      "✓",
+	}
+	if m.isPlain() {
+		glyphs = map[Kind]string{
+			KindBlocked:     "!",
+			KindNeedsReview: "?",
+			KindRunning:     "~",
+			KindReady:       "+",
+			KindMerged:      "v",
+		}
 	}
 	for _, k := range []Kind{KindBlocked, KindNeedsReview, KindRunning, KindReady} {
 		n := 0
@@ -2204,7 +2237,11 @@ func (m Model) fullCounts() (parts []string, kinds []Kind) {
 func (m Model) headerLine(w int) string {
 	app := "lead"
 	if m.opts.Repo != "" {
-		app += " — " + Sanitize(m.opts.Repo)
+		sep := " — "
+		if m.isPlain() {
+			sep = " - "
+		}
+		app += sep + Sanitize(m.opts.Repo)
 	}
 	syncText, syncTok := m.syncBadge()
 	filterBadge := m.filterBadgeText()

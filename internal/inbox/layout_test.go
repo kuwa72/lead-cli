@@ -26,9 +26,9 @@ func resizeWindow(t *testing.T, m Model, w, h int) Model {
 }
 
 func TestLayout_TooSmallNoticeAndKeyBlock(t *testing.T) {
-	m := newSizedFixture(t, 79, 24)
+	m := newSizedFixture(t, 59, 18)
 	v := m.View()
-	if !strings.Contains(v, "Terminal too small. Resize to 80x24.") {
+	if !strings.Contains(v, "Terminal too small") || !strings.Contains(v, "60x18") || !strings.Contains(v, "[q] Quit") {
 		t.Fatalf("expected size notice, got:\n%s", v)
 	}
 	if strings.Contains(v, "#7") {
@@ -42,9 +42,9 @@ func TestLayout_TooSmallNoticeAndKeyBlock(t *testing.T) {
 }
 
 func TestLayout_HeightTooSmall(t *testing.T) {
-	m := newSizedFixture(t, 120, 23)
+	m := newSizedFixture(t, 120, 17)
 	if !strings.Contains(m.View(), "Terminal too small") {
-		t.Errorf("height 23 should show size notice")
+		t.Errorf("height 17 should show size notice")
 	}
 }
 
@@ -87,7 +87,7 @@ func TestLayout_ResizePreservesSelection(t *testing.T) {
 	m, _ = Drain(m, m.loadPreviewForCurrent())
 	wantCursor := m.cursor
 	// shrink to too-small then restore
-	m = resizeWindow(t, m, 79, 24)
+	m = resizeWindow(t, m, 59, 17)
 	m = resizeWindow(t, m, 120, 30)
 	if m.cursor != wantCursor {
 		t.Fatalf("cursor should be restored to #8 (%d), got %d", wantCursor, m.cursor)
@@ -207,9 +207,9 @@ func TestLayout_NarrowSplitPreview(t *testing.T) {
 func TestLayout_SplitPaneWidths(t *testing.T) {
 	tests := []struct{ w, leftW, rightW int }{
 		{86, 48, 37},
-		{100, 49, 50},
-		{120, 59, 60},
-		{200, 99, 100},
+		{100, 54, 45},
+		{120, 65, 54},
+		{200, 103, 96},
 	}
 	for _, tc := range tests {
 		t.Run(fmt.Sprintf("w%d", tc.w), func(t *testing.T) {
@@ -265,8 +265,8 @@ func TestLayout_PreviewHeaderAndEmptyStateNeverOverflowRightPane(t *testing.T) {
 func TestLayout_SplitPaneResizeWithKeysAndMouse(t *testing.T) {
 	m := newSizedFixture(t, 120, 30)
 	baseLeft, baseRight := m.splitWidths(120)
-	if baseLeft != 59 || baseRight != 60 {
-		t.Fatalf("expected default splitWidths(120) = (59, 60), got (%d, %d)", baseLeft, baseRight)
+	if baseLeft != 65 || baseRight != 54 {
+		t.Fatalf("expected default splitWidths(120) = (65, 54), got (%d, %d)", baseLeft, baseRight)
 	}
 
 	// Press '<' twice to narrow the left pane and widen the right Inspector pane
@@ -283,7 +283,7 @@ func TestLayout_SplitPaneResizeWithKeysAndMouse(t *testing.T) {
 		t.Errorf("pressing '>' should grow leftW, got %d vs %d", leftAfterGrow, leftW)
 	}
 
-	// Press '=' to reset to default 50:50
+	// Press '=' to reset to default 55:45
 	m = press(t, m, "=")
 	resetLeft, resetRight := m.splitWidths(120)
 	if resetLeft != baseLeft || resetRight != baseRight {

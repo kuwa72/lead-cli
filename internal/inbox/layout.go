@@ -12,17 +12,22 @@ import (
 	"github.com/kuwa72/lead-cli/internal/state"
 )
 
-// minWidth/minHeight gate the dashboard layout (docs/rfc-inbox-ui-density.md §2.1).
+// minWidth/minHeight gate the dashboard layout (docs/rfc-inbox-ux-v2.md §4).
 // minListW/minPreviewW are the smallest usable widths for the list pane
 // and the preview content column in split mode.
 const (
-	minWidth          = 80
-	minHeight         = 24
-	minListW          = 48
-	minPreviewW       = 36
-	splitResizeStep   = 4
-	minResizeListW    = 30
-	minResizePreviewW = 28
+	minWidth              = 60
+	minHeight             = 18
+	compactEmptyMaxHeight = 24
+	narrowMaxWidth        = 79
+	ultraWideMinWidth     = 160
+	maxUltraWideTitleW    = 68
+	maxReadableBodyW      = 84
+	minListW              = 48
+	minPreviewW           = 36
+	splitResizeStep       = 4
+	minResizeListW        = 30
+	minResizePreviewW     = 28
 )
 
 // splitMinW is the smallest terminal width that fits both panes:
@@ -52,10 +57,14 @@ func (m Model) isSplit() bool {
 // splitPaneWidths apportions a terminal of width w between the list pane
 // (leftW) and the preview pane (rightW, including its 1-cell left
 // padding); the pane border takes the remaining cell. The default split is
-// balanced 50:50, clamped so neither pane shrinks below its minimum.
+// 55:45 (52:48 at ultra-wide >= 160), clamped so neither pane shrinks below its minimum.
 func splitPaneWidths(w int) (leftW, rightW int) {
 	avail := w - 1 // pane border
-	leftW = avail / 2
+	pct := 55
+	if w >= ultraWideMinWidth {
+		pct = 52
+	}
+	leftW = avail * pct / 100
 	if leftW < minListW {
 		leftW = minListW
 	}
@@ -132,13 +141,16 @@ func cellWidth(s string) int { return lipgloss.Width(s) }
 
 // truncTail truncates s to at most w display cells, ending with "…" when cut.
 func truncTail(s string, w int) string {
+	return truncTailWithEll(s, w, "…")
+}
+
+func truncTailWithEll(s string, w int, ell string) string {
 	if cellWidth(s) <= w {
 		return s
 	}
 	if w <= 0 {
 		return ""
 	}
-	ell := "…"
 	ew := runewidth.StringWidth(ell)
 	if ew > w {
 		return "~"
@@ -154,6 +166,15 @@ func truncTail(s string, w int) string {
 		used += rw
 	}
 	return b.String() + ell
+}
+
+// truncTailFor truncates s using ASCII "~" in plain/ASCII mode so widths are
+// identical under both RUNEWIDTH_EASTASIAN=0 and RUNEWIDTH_EASTASIAN=1.
+func (m Model) truncTailFor(s string, w int) string {
+	if m.isPlain() {
+		return truncTailWithEll(asciiReplace(s), w, "~")
+	}
+	return truncTailWithEll(s, w, "…")
 }
 
 // wrapCells breaks s into lines of at most w display cells without dropping
@@ -253,18 +274,57 @@ func rowAge(r Row, now time.Time) string {
 	return shortAge(r.Item.UpdatedAt, now)
 }
 
-// listColumns holds the resolved column widths for one render pass.
-type listColumns struct {
-	issueW, titleW, updW, agentW, triesW, prW int
-	showUpd, showAgent, showTries, showPR     bool
+// statusGlyph returns a guaranteed 1-cell ASCII state symbol safe under
+// RUNEWIDTH_EASTASIAN=1.
+func statusGlyph(k Kind) string {
+	switch k {
+	case KindBlocked:
+		return "!"
+	case KindNeedsReview:
+		return "?"
+	case KindRunning:
+		return "~"
+	case KindReady:
+		return "+"
+	case KindMerged:
+		return "v"
+	default:
+		return "-"
+	}
 }
 
-// listColumns resolves widths against leftW. Numeric columns expand to the
-// widest value in the current data; when the title cannot keep 20 cells the
-// Updated → Agent → Tries → PR columns are hidden in that order.
+func statusGlyphToken(k Kind) Token {
+	switch k {
+	case KindBlocked:
+		return TokenStatusError
+	case KindNeedsReview:
+		return TokenStatusWarning
+	case KindRunning:
+		return TokenStatusInfo
+	case KindReady, KindMerged:
+		return TokenStatusSuccess
+	default:
+		return TokenFgSecondary
+	}
+}
+
+// isNarrow reports whether the terminal is in the 60x24 1-pane degraded tier.
+func (m Model) isNarrow() bool {
+	return m.width > 0 && m.width <= narrowMaxWidth
+}
+
+// listColumns holds the resolved column widths for one render pass.
+type listColumns struct {
+	issueW, titleW, updW, agentW, triesW, prW, statusW int
+	showUpd, showAgent, showTries, showPR, showStatus  bool
+	compactHeaders                                     bool
+}
+
+// listColumns resolves widths against leftW according to the active breakpoint:
+//   - Narrow (60 <= w < 80): #Num + Title + Age + S (maximizes title width >= 40)
+//   - Wide Split (86 <= w < 160): #Num + Title + Age + PR + S (38-46 title cells at 120)
+//   - Standard (80 <= w < 86) & Ultra-Wide (w >= 160): all auxiliary columns, title clamped <= 68
 func (m Model) listColumns(leftW int) listColumns {
-	c := listColumns{issueW: 6, updW: 7, agentW: 7, triesW: 5, prW: 6,
-		showUpd: true, showAgent: true, showTries: true, showPR: true}
 	maxNum, maxTries, maxPR := 0, 0, 0
 	for _, s := range m.sections {
 		for _, it := range s.Items {
@@ -279,15 +339,46 @@ func (m Model) listColumns(leftW int) listColumns {
 			}
 		}
 	}
-	if d := digits(maxNum); d > c.issueW {
-		c.issueW = d
+
+	var c listColumns
+	switch {
+	case m.isNarrow():
+		c = listColumns{
+			issueW: 5, updW: 4, statusW: 1,
+			showUpd: true, showStatus: true,
+			compactHeaders: true,
+		}
+		if d := digits(maxNum) + 1; d > c.issueW {
+			c.issueW = d
+		}
+	case m.isSplit() && m.width < ultraWideMinWidth:
+		c = listColumns{
+			issueW: 5, updW: 4, prW: 5, statusW: 1,
+			showUpd: true, showPR: true, showStatus: true,
+			compactHeaders: true,
+		}
+		if d := digits(maxNum) + 1; d > c.issueW {
+			c.issueW = d
+		}
+		if d := digits(maxPR) + 1; d > c.prW {
+			c.prW = d
+		}
+	default:
+		c = listColumns{
+			issueW: 6, updW: 7, agentW: 7, triesW: 5, prW: 6, statusW: 1,
+			showUpd: true, showAgent: true, showTries: true, showPR: true, showStatus: true,
+		}
+		if d := digits(maxNum); d > c.issueW {
+			c.issueW = d
+		}
+		if d := digits(maxTries); d > c.triesW {
+			c.triesW = d
+		}
+		if d := digits(maxPR) + 1; d > c.prW {
+			c.prW = d
+		}
 	}
-	if d := digits(maxTries); d > c.triesW {
-		c.triesW = d
-	}
-	if d := digits(maxPR) + 1; d > c.prW {
-		c.prW = d // '#' + digits
-	}
+
 	for {
 		meta := 0
 		if c.showUpd {
@@ -302,12 +393,15 @@ func (m Model) listColumns(leftW int) listColumns {
 		if c.showPR {
 			meta += c.prW + 1
 		}
+		if c.showStatus {
+			meta += c.statusW + 1
+		}
 		c.titleW = leftW - (2 + c.issueW + 1 + meta)
 		if c.titleW >= 20 {
 			break
 		}
 		switch {
-		case c.showUpd:
+		case c.showAgent && c.showUpd:
 			c.showUpd = false
 		case c.showAgent:
 			c.showAgent = false
@@ -315,9 +409,19 @@ func (m Model) listColumns(leftW int) listColumns {
 			c.showTries = false
 		case c.showPR:
 			c.showPR = false
+		case c.showUpd:
+			c.showUpd = false
+		case c.showStatus:
+			c.showStatus = false
 		default:
-			return c // even title must shrink below 20
+			if c.titleW < 0 {
+				c.titleW = 0
+			}
+			return c
 		}
+	}
+	if m.width >= ultraWideMinWidth && c.titleW > maxUltraWideTitleW {
+		c.titleW = maxUltraWideTitleW
 	}
 	return c
 }
@@ -325,11 +429,17 @@ func (m Model) listColumns(leftW int) listColumns {
 func (m Model) columnHeaderLine(c listColumns, leftW int) string {
 	var b strings.Builder
 	b.WriteString("  ") // selection column
-	b.WriteString(fitRight("Issue", c.issueW))
+	issueHdr := "Issue"
+	updHdr := "Updated"
+	if c.compactHeaders {
+		issueHdr = "#Num"
+		updHdr = "Age"
+	}
+	b.WriteString(fitRight(issueHdr, c.issueW))
 	b.WriteString(" ")
 	b.WriteString(fitLeft("Title", c.titleW))
 	if c.showUpd {
-		b.WriteString(" " + fitRight("Updated", c.updW))
+		b.WriteString(" " + fitRight(updHdr, c.updW))
 	}
 	if c.showAgent {
 		b.WriteString(" " + fitLeft("Agent", c.agentW))
@@ -340,6 +450,9 @@ func (m Model) columnHeaderLine(c listColumns, leftW int) string {
 	if c.showPR {
 		b.WriteString(" " + fitRight("PR", c.prW))
 	}
+	if c.showStatus {
+		b.WriteString(" " + fitRight("S", c.statusW))
+	}
 	plain := padRight(b.String(), leftW)
 	if m.theme == nil {
 		return plain
@@ -348,9 +461,9 @@ func (m Model) columnHeaderLine(c listColumns, leftW int) string {
 }
 
 // compactEmptySections reports whether empty sections are compressed into one
-// bottom summary row to save vertical space on 80x24 or shorter terminals.
+// bottom summary row to save vertical space on 60x24 / 80x24 or shorter terminals.
 func (m Model) compactEmptySections() bool {
-	return m.height > 0 && m.height <= minHeight
+	return m.height > 0 && m.height <= compactEmptyMaxHeight
 }
 
 // renderRow renders one visible row (header, empty summary, or item) into leftW cells.
@@ -406,7 +519,7 @@ func (m Model) renderRow(r Row, c listColumns, leftW int, selected bool, now tim
 	if it.Kind == KindRunning && it.Stage != "" {
 		badge = "[" + Sanitize(it.Stage) + "]"
 		badgeToken = TokenAccentPrimary
-		rawTitle = truncTail(rawTitle, c.titleW-cellWidth(badge)-2)
+		rawTitle = m.truncTailFor(rawTitle, c.titleW-cellWidth(badge)-2)
 		title = rawTitle
 		if title != "" {
 			title += "  "
@@ -417,22 +530,22 @@ func (m Model) renderRow(r Row, c listColumns, leftW int, selected bool, now tim
 		// kept whole while the title yields space for it (issue #212).
 		badge = fmt.Sprintf("deferred: blocked by #%d", it.DeferredBy)
 		badgeToken = TokenStatusWarning
-		rawTitle = truncTail(rawTitle, c.titleW-cellWidth(badge)-2)
+		rawTitle = m.truncTailFor(rawTitle, c.titleW-cellWidth(badge)-2)
 		title = rawTitle
 		if title != "" {
 			title += "  "
 		}
 		title += badge
 	} else {
-		rawTitle = truncTail(rawTitle, c.titleW)
+		rawTitle = m.truncTailFor(rawTitle, c.titleW)
 		title = rawTitle
 	}
 	issueCell := fitRight(fmt.Sprintf("#%d", it.Number), c.issueW)
-	titleCell := fitLeft(title, c.titleW)
+	titleCell := padRight(m.truncTailFor(title, c.titleW), c.titleW)
 	b.WriteString(issueCell)
 	b.WriteString(" ")
 	b.WriteString(titleCell)
-	var updCell, agentCell, triesCell, prCell string
+	var updCell, agentCell, triesCell, prCell, statusCell string
 	if c.showUpd {
 		updCell = fitRight(rowAge(r, now), c.updW)
 		b.WriteString(" " + updCell)
@@ -460,6 +573,10 @@ func (m Model) renderRow(r Row, c listColumns, leftW int, selected bool, now tim
 		}
 		prCell = fitRight(pr, c.prW)
 		b.WriteString(" " + prCell)
+	}
+	if c.showStatus {
+		statusCell = fitRight(statusGlyph(it.Kind), c.statusW)
+		b.WriteString(" " + statusCell)
 	}
 	plain := padRight(b.String(), leftW)
 	if selected && m.theme != nil {
@@ -500,6 +617,9 @@ func (m Model) renderRow(r Row, c listColumns, leftW int, selected bool, now tim
 				prTok = TokenStatusInfo
 			}
 			sb.WriteString(m.theme.Render(" "+prCell, prTok, TokenBgCanvas, false, false, false))
+		}
+		if c.showStatus {
+			sb.WriteString(m.theme.Render(" "+statusCell, statusGlyphToken(it.Kind), TokenBgCanvas, true, false, false))
 		}
 		return m.fillLine(sb.String(), leftW, TokenBgCanvas)
 	}
@@ -568,18 +688,13 @@ func (m Model) previewPaneHeight() int {
 	return m.bodyHeightFor(strings.Count(m.footer(), "\n") + 1)
 }
 
-// previewTitleLines wraps the selected issue's title to w cells without ellipsis,
-// bounded to at most half the pane height on very short terminals.
+// previewTitleLines wraps the selected issue's title to min(w, maxReadableBodyW)
+// cells without ellipsis, bounded to at most half the pane height on very short terminals.
 func (m Model) previewTitleLines(w, h int) []string {
 	if w <= 0 || h <= 0 || m.detail.Number == 0 {
 		return nil
 	}
-	lines := wrapCells(Sanitize(m.detail.Title), w)
-	maxTitleH := max(1, h/2)
-	if len(lines) > maxTitleH {
-		lines = lines[:maxTitleH]
-	}
-	return lines
+	return m.previewCacheEntry(w, h, m.isLiveTailActive()).titleLines
 }
 
 // previewWrappedBody returns the wrapped visual lines of the active inspector tab
@@ -593,16 +708,17 @@ func (m Model) previewWrappedBody(w, bodyH int) ([]string, bool) {
 		return nil, false
 	}
 
+	wrapW := min(w, maxReadableBodyW)
 	isLiveLog := m.inspectorTab == inspectorTabLog && (m.detailAgentLog != "" || row.Item.LogPath != "" || row.Item.Kind == KindRunning)
 
 	if isLiveLog && m.logFollow && m.previewOffset == 0 && m.detailAgentLog != "" {
-		return m.liveLogWrappedBody(row.Item, w, bodyH)
+		return m.liveLogWrappedBody(row.Item, wrapW, bodyH)
 	}
 
 	content, more := m.previewContent(maxPreviewLogicalLines)
 	var allVisual []string
 	for _, l := range content {
-		allVisual = append(allVisual, wrapCells(Sanitize(l), w)...)
+		allVisual = append(allVisual, wrapCells(Sanitize(l), wrapW)...)
 	}
 	overflows := more || len(allVisual) > bodyH
 	return allVisual, overflows
@@ -668,26 +784,13 @@ func (m Model) maxPreviewOffset() int {
 	if w <= 0 || h <= 0 {
 		return 0
 	}
-	titleLines := m.previewTitleLines(w, h)
-	bodyH := h - len(titleLines)
-	if bodyH <= 1 {
-		return 0
-	}
-	content, _ := m.previewContent(maxPreviewLogicalLines)
-	var allVisual []string
-	for _, l := range content {
-		allVisual = append(allVisual, wrapCells(Sanitize(l), w)...)
-	}
-	if len(allVisual) <= bodyH {
-		return 0
-	}
-	visBudget := max(1, bodyH-1)
-	return max(0, len(allVisual)-visBudget)
+	return m.previewCacheEntry(w, h, false).maxOffset
 }
 
 // previewOverflows reports whether the selected issue's preview is taller than
 // the pane, so J/K can reveal more content. Pane height and wrapped visual lines
-// are resolved here so the scroll hint and previewLines agree on what overflows.
+// are resolved via renderCache so the scroll hint and previewLines agree and
+// never recompute twice per frame.
 func (m Model) previewOverflows() bool {
 	if !m.isSplit() {
 		return false
@@ -702,13 +805,7 @@ func (m Model) previewOverflows() bool {
 	if w <= 0 || h <= 0 {
 		return false
 	}
-	titleLines := m.previewTitleLines(w, h)
-	bodyH := h - len(titleLines)
-	if bodyH <= 0 {
-		return true
-	}
-	_, overflows := m.previewWrappedBody(w, bodyH)
-	return overflows
+	return m.previewCacheEntry(w, h, m.isLiveTailActive()).overflows
 }
 
 // previewHeader is the column-header cell above the right preview pane.
@@ -835,14 +932,16 @@ func (m Model) previewLines(w, h int) []string {
 		return nil
 	}
 
-	titleLines := m.previewTitleLines(w, h)
-	lines := append([]string(nil), titleLines...)
-	bodyH := h - len(titleLines)
+	liveTail := m.isLiveTailActive()
+	entry := m.previewCacheEntry(w, h, liveTail)
+	lines := append([]string(nil), entry.titleLines...)
+	bodyH := h - len(entry.titleLines)
 	if bodyH <= 0 {
 		return lines[:h]
 	}
 
-	allVisual, overflows := m.previewWrappedBody(w, bodyH)
+	allVisual := entry.bodyVisual
+	overflows := entry.overflows
 	if !overflows && m.previewOffset == 0 && !(m.inspectorTab == inspectorTabLog && !m.logFollow) {
 		lines = append(lines, allVisual...)
 		for len(lines) < h {
@@ -851,13 +950,9 @@ func (m Model) previewLines(w, h int) []string {
 		return lines[:h]
 	}
 
-	// When previewOffset > 0 (or paused on 3:Log), use the full wrapped visual lines so the user can scroll freely.
+	// When scrolling or paused on 3:Log, pull the full wrapped visual lines from renderCache.
 	if m.previewOffset > 0 || (m.inspectorTab == inspectorTabLog && !m.logFollow) {
-		content, _ := m.previewContent(maxPreviewLogicalLines)
-		allVisual = nil
-		for _, l := range content {
-			allVisual = append(allVisual, wrapCells(Sanitize(l), w)...)
-		}
+		allVisual = m.previewCacheEntry(w, h, false).bodyVisual
 	}
 
 	visBudget := max(1, bodyH-1)
@@ -871,7 +966,7 @@ func (m Model) previewLines(w, h int) []string {
 		lines = append(lines, allVisual[offset:end]...)
 	}
 	if len(lines) < h {
-		lines = append(lines, truncTail("Enter: Full details", w))
+		lines = append(lines, truncTail("Enter: Full details", min(w, maxReadableBodyW)))
 	}
 	for len(lines) < h {
 		lines = append(lines, "")
@@ -902,33 +997,52 @@ func (m *Model) scrollToCursor() {
 	}
 }
 
-// viewTooSmall renders the size notice for sub-minimum terminals.
+// viewTooSmall renders the size notice for terminals below 60x18.
 func (m Model) viewTooSmall() string {
 	w := m.screenWidth()
-	msg := "Terminal too small. Resize to 80x24. [q] Quit"
-	var b strings.Builder
-	for cellWidth(msg) > 0 {
-		line := truncTail(msg, w)
-		if line == msg && cellWidth(msg) <= w {
-			b.WriteString(msg + "\n")
+	h := m.height
+	raw := []string{
+		"lead inbox",
+		"",
+		"! Terminal too small",
+		fmt.Sprintf("  Current: %dx%d  Min: %dx%d", m.width, m.height, minWidth, minHeight),
+		"",
+		"Recommended sizes:",
+		"  60x24   1-pane narrow (tmux split)",
+		"  80x24   standard list",
+		"  120x40  2-pane split (55:45)",
+		"",
+		"[q] Quit",
+	}
+	if h > 0 && h < len(raw) {
+		raw = []string{
+			"lead inbox",
+			"! Terminal too small",
+			fmt.Sprintf("Current: %dx%d  Min: %dx%d", m.width, m.height, minWidth, minHeight),
+			"Recommended: 60x24 / 80x24 / 120x40",
+			"[q] Quit",
+		}
+	}
+	var out []string
+	for _, line := range raw {
+		if h > 0 && len(out) >= h {
 			break
 		}
-		// crude wrap: cut at width
-		line = ""
-		used := 0
-		for i, r := range msg {
-			rw := runewidth.RuneWidth(r)
-			if used+rw > w {
-				line = msg[:i]
-				break
+		line = truncTail(line, w)
+		if m.theme != nil {
+			tok := TokenFgPrimary
+			switch {
+			case strings.HasPrefix(line, "!"):
+				tok = TokenStatusWarning
+			case strings.HasPrefix(line, "lead inbox"):
+				tok = TokenFgEmphasis
+			case strings.HasPrefix(line, "[q]"):
+				tok = TokenAccentPrimary
 			}
-			used += rw
+			line = m.theme.Render(line, tok, TokenBgCanvas, tok == TokenFgEmphasis || tok == TokenStatusWarning, false, false)
+			line = m.fillLine(line, w, TokenBgCanvas)
 		}
-		if line == "" {
-			line = msg
-		}
-		b.WriteString(line + "\n")
-		msg = strings.TrimPrefix(msg[len(line):], " ")
+		out = append(out, line)
 	}
-	return b.String()
+	return strings.Join(out, "\n") + "\n"
 }
