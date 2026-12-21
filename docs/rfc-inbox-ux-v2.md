@@ -3,7 +3,7 @@
 - **対象**: `lead-cli` (`internal/inbox/`)
 - **技術スタック**: Go 1.24 / `github.com/charmbracelet/bubbletea v0.24.2` / `github.com/charmbracelet/lipgloss v0.7.1` / `github.com/mattn/go-runewidth v0.0.15` / `github.com/muesli/termenv v0.15.2` (Charm v1 系)
 - **準拠・適用スキル**: `gfargo/tui-design-skill@tui-design` / `existential-birds/beagle@bubbletea-code-review` / `wondelai/skills@ux-heuristics` / `ui-craft` / `ui-craft-dense-dashboard` / `desktop-app-design`
-- **ステータス**: Design Spec v2.0（レビュー・Phase 1〜5 Issue 分割用）
+- **ステータス**: Implemented (Phase 1–5 completed)
 - **後方互換ポリシー**: WIP のため UI/キーの非互換簡素化を許容。既存のファイルデータ読み取り互換（`workflows.json`, `cache/*.json`, `seen.json`, `inbox-config.json`）のみ維持する。
 
 ---
@@ -879,13 +879,13 @@ end note
 
 各 Phase は `AGENTS.md` の Issue 駆動 TDD ワークフロー（`1 Phase = 1 Issue / 1 PR`・振る舞いテストのみ・`RUNEWIDTH_EASTASIAN=1` 検証込み）で段階的に安全実装する。
 
-| Phase | ゴール | 主な対象ファイル | コア TDD 受入条件 |
-| :---: | :--- | :--- | :--- |
-| **Phase 1** | **溢れ解消・クローム 4 行化・テーマ統一**（最優先基盤） | `inbox.go`, `layout.go`, `log.go`, `settings.go`, `theme.go` | `80×24`（`needsEnable` 有無・`ModePlain`）で厳密 24 行以下・全行 80 セル以下、`viewSettings` hex ゼロ、`viewDetail` diff 色保持、背景塗り漏れゼロ |
-| **Phase 2** | **Overview 純化・フォーカス隔離・安全確認ティア** | `preview.go`, `inbox.go`, `sections.go`, `confirm.go` | `inspectorFocus` で `q` 不終了＆`a`/`x`/`d` 無効、`blocked` の `a` / `running` の `d` / `m(dangerous)` は `y` 押下まで未実行、`Blocked reason` 出現 ≤1 回 |
-| **Phase 3** | **`/` フィルタ・`:` パレット・スクロール `?`・Log Follow** | `actions.go`, `filter.go`, `palette.go`, `help.go`, `log.go` | `/` 一致絞り込み＆`Esc` 解除、`modeHelp` が 80×24 で 24 行以内＆スクロール可、`modeLog` 上スクロールで一時停止＋新着数表示＋`f` 再開 |
-| **Phase 4** | **60 列 Narrow 縮退・55:45 分割・`View()` キャッシュ & Golden** | `layout.go`, `render_cache.go`, `inbox_test.go` | 同一状態連続 `View()` 5 回で `previewContent` 呼出 ≤1 回、`60×24`/`80×24`/`120×40`（日本語含む・`RUNEWIDTH_EASTASIAN=1`）全行幅 `<=width` Golden 通過 |
-| **Phase 5** | **一括既読（Undo 付）・3 行日本語入力・マウス整合** | `inbox.go`, `cursor.go`, `log.go`, `seen.go` | `modeLog` ホイール方向統一、90 セル日本語入力の 3 行折り返し＋キャレット範囲内、`c`→`:undo` 復元、`C` 確認付き一括既読 |
+| Phase | 状態 | ゴール | 主な対象ファイル | コア TDD 受入条件 |
+| :---: | :---: | :--- | :--- | :--- |
+| **Phase 1** | 完了 | **溢れ解消・クローム 4 行化・テーマ統一**（最優先基盤） | `inbox.go`, `layout.go`, `log.go`, `settings.go`, `theme.go` | `80×24`（`needsEnable` 有無・`ModePlain`）で厳密 24 行以下・全行 80 セル以下、`viewSettings` hex ゼロ、`viewDetail` diff 色保持、背景塗り漏れゼロ |
+| **Phase 2** | 完了 | **Overview 純化・フォーカス隔離・安全確認ティア** | `preview.go`, `inbox.go`, `sections.go`, `confirm.go` | `inspectorFocus` で `q` 不終了＆`a`/`x`/`d` 無効、`blocked` の `a` / `running` の `d` / `m(dangerous)` は `y` 押下まで未実行、`Blocked reason` 出現 ≤1 回 |
+| **Phase 3** | 完了 | **`/` フィルタ・`:` パレット・スクロール `?`・Log Follow** | `actions.go`, `filter.go`, `palette.go`, `help.go`, `log.go` | `/` 一致絞り込み＆`Esc` 解除、`modeHelp` が 80×24 で 24 行以内＆スクロール可、`modeLog` 上スクロールで一時停止＋新着数表示＋`f` 再開 |
+| **Phase 4** | 完了 | **60 列 Narrow 縮退・55:45 分割・`View()` キャッシュ & Golden** | `layout.go`, `render_cache.go`, `inbox_test.go` | 同一状態連続 `View()` 5 回で `previewContent` 呼出 ≤1 回、`60×24`/`80×24`/`120×40`（日本語含む・`RUNEWIDTH_EASTASIAN=1`）全行幅 `<=width` Golden 通過 |
+| **Phase 5** | 完了 | **一括既読（Undo 付）・3 行日本語入力・マウス整合** | `inbox.go`, `cursor.go`, `log.go`, `seen.go` | `modeLog` ホイール方向統一、90 セル日本語入力の 3 行折り返し＋キャレット範囲内、`c`→`:undo` 復元、`C` 確認付き一括既読 |
 
 ---
 

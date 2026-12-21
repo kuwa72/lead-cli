@@ -8,37 +8,59 @@ Without a subcommand, `lead` opens the inbox (docs/rfc-inbox-ux.md §5). The inb
 
 `lead` needs an interactive terminal. Run `--help` or a subcommand when not in a TTY.
 
-Sections:
+The UX v2 cockpit layout uses 4 fixed chrome rows (header, column header, event ticker / wrapped 3-line CJK-safe input, context-sensitive footer), theme tokens across every mode (Dark/Light/`NO_COLOR`/plain), and responsive breakpoints:
 
-- レビュー待ち (`needs-review`): issues waiting for human approval
-- 止まってる (`blocked`): agents that failed or are stuck; `lead resume <issue>` reconnects to the existing branch and worktree
-- 最近マージ (`merged`, collapsible): recently merged issues for staging verification
-- 実行中 (`running`, collapsible): currently running agents
+- `<60×18`: too-small guard with recommended sizes
+- `60×24`: 1-pane narrow degraded layout (tmux split safe)
+- `80×24`: standard single-pane list (empty sections compressed)
+- `120×40`: 2-pane **55:45** split with tabbed inspector (`1:Overview`, `2:Diff`, `3:Log` with live `FOLLOW`)
+- `160×+` (`200×60`): ultra-wide 52:48 split with readable body/title clamps
 
-Selecting an issue shows an `Evidence & Status` summary at the top of the preview pane (latest PR review verdict/scenarios/blockers, failure taxonomy or last error, and JSONL log activity/token/cost summary).
+Sections (ordered by operator actionability):
+
+- **Blocked** (`blocked`): stopped/failed agents and guardrail pauses; `a` opens a Tier 3 confirm modal showing protected files
+- **Needs review** (`needs-review`): issues waiting for human approval
+- **Running** (`running`): currently running agents
+- **Ready** (`ready`): queued issues awaiting dispatch (deferred items show `blocked by #N`)
+- **Merged** (`merged`, collapsible): recently merged issues; confirm individually with `c` (5s `:undo`) or in bulk with `C` (Tier 2 confirm + 5s `:undo`)
+- **Backlog** (`backlog`, collapsible): unlabelled open issues
+
+Selecting an issue shows a purified `Overview` decision card in the right pane, with `PR Diff` and `Agent Live Output` separated into `2:Diff` and `3:Log` tabs (`L` opens the full-screen Event Log overlay with `FOLLOW` auto-tail). Confirmation modals protect moderate (**Tier 2**: `x`, `d`, `m`→`dangerous`, `C`, quitting with pending ops) and severe (**Tier 3**: `a` guardrail override) actions, defaulting to `N`.
 
 ### Keys
 
 | Key | Action |
 |---|---|
-| `a` | approve: `needs-review` → `ready` |
+| `a` | approve `needs-review` / `backlog` → `ready`, or override `blocked` (Tier 3 confirm if guardrail-stopped) |
 | `e` | edit body with `$EDITOR`, then approve |
-| `x` | reject and close the issue |
+| `x` | reject and close the issue (reason + Tier 2 `[y/N]` confirm) |
 | `t` | add a comment; spec or impl agent will re-run |
 | `p` | peek at the agent log with `$PAGER` |
+| `c` | mark selected `Merged` issue as read (5s Undo toast via `:undo`) |
+| `C` | mark all visible unread `Merged` issues as read (Tier 2 `[y/N]` confirm, 5s `:undo`) |
 | `n` | report real-machine NG and spawn a follow-up issue |
+| `d` | stop running agent (`lead stop`, Tier 2 `[y/N]` confirm) |
 | `r` | open `AGENTS.md` in `$EDITOR` |
-| `s` | create a new `needs-review` issue (direct, or `!one-liner` for AI spec) |
+| `s` | create a new `needs-review` issue (direct, or `!one-liner` for AI spec; wraps up to 3 lines) |
+| `/` | live filter issues by `#`, title, section, agent, or PR |
+| `:` / `Ctrl+P` | open command palette (fuzzy search, includes `:undo` when available) |
+| `L` | open full-screen Event Log history overlay (`FOLLOW` / `f` / `G` to resume) |
 | `,` / `S` | open Settings view (configure Issue creation default, agent, mode) |
 | `o` | open the selected issue in a browser |
-| `m` | cycle agent dispatch mode (`batch` / `dangerous` / `interactive`) |
-| `g` | cycle active agent (`agy` / `claude` / `codex` / `devin` / etc.) |
+| `m` | cycle agent dispatch mode (`batch` / `dangerous` [Tier 2 confirm] / `interactive`) |
+| `g` | cycle active agent (`agy` / `claude` / `codex` / `devin` / `opencode` / `gemini`) |
+| `Tab` | toggle focus between list and inspector pane (keys isolated in inspector focus) |
+| `1`/`2`/`3` or `[`/`]` | switch inspector tab (`1:Overview`, `2:Diff`, `3:Log`) |
+| `<`/`>` or `-`/`+` / `=` | resize split panes (`=` resets to default 55:45) |
 | `J`/`K` | scroll preview pane down/up |
-| `Enter` | show the full issue body / PR diff |
-| `z` | toggle section expand/collapse |
-| `R` | refresh |
-| `?` | show help |
-| `q` | quit |
+| `f` / `G` | resume `FOLLOW` auto-tail in `3:Log` / `L` Event Log overlay |
+| `Enter` | open full-screen issue detail view (or toggle section on a header) |
+| `z` | toggle all sections expand/collapse |
+| `R` | refresh and clear conflict/error state |
+| `?` | open scrollable help generated from `actionRegistry` |
+| `Esc` | step back (close modal/detail/filter/inspector focus; never quits root) |
+| `q` | close overlay/focus, or quit root (Tier 2 confirm if pending ops) |
+| `Ctrl+C` | quit immediately |
 
 ## Subcommands
 
@@ -221,5 +243,5 @@ then finish), so the implementer never runs that step itself.
 
 - `AGENTS.md` is the single entry point for project conventions.
 - Work follows the issue-driven TDD, branch-per-PR, CI-wait, squash-merge flow in `AGENTS.md`.
-- The full inbox UX spec is in `docs/rfc-inbox-ux.md`.
+- The full inbox UX v2 spec is in [docs/rfc-inbox-ux-v2.md](docs/rfc-inbox-ux-v2.md) (previous v1 spec: `docs/rfc-inbox-ux.md`).
 - Self-hosting and dogfooding workflow is documented in `docs/selfhost.md`.

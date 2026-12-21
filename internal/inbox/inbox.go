@@ -121,7 +121,14 @@ const (
 	inspectorTabOverview = 0
 	inspectorTabDiff     = 1
 	inspectorTabLog      = 2
+	seenUndoTTL          = 5 * time.Second
+	maxInputLines        = 3
 )
+
+type seenUndoState struct {
+	numbers   []int
+	expiresAt time.Time
+}
 
 type inputState struct {
 	prompt       string
@@ -172,6 +179,7 @@ type Model struct {
 	loading           bool
 	refreshedAt       time.Time
 	sessionSince      time.Time // loaded last_seen_at at session start; refresh uses this
+	sessionStarted    bool      // true once the first load captured sessionSince
 	width             int
 	height            int
 	listTop           int // first visible row in the scrolled list body
@@ -214,6 +222,7 @@ type Model struct {
 	dataRev          int          // monotonic revision bumped on data/state changes for renderCache
 	renderCache      *renderCache // memoizes previewContent + wrapCells across View() calls
 	caret            *caretSync   // hardware-cursor target while modeInput/modeFilter renders (issue #160)
+	seenUndo         seenUndoState
 }
 
 // Messages.
@@ -225,10 +234,12 @@ type (
 		repoOpenCount int
 	}
 	doneMsg struct {
-		status  string
-		err     error
-		refresh bool
-		number  int // issue number the operation targeted, for pendingOps tracking
+		status      string
+		err         error
+		refresh     bool
+		number      int   // issue number the operation targeted, for pendingOps tracking
+		undoNumbers []int // newly confirmed merged issue numbers eligible for 5s :undo
+		clearUndo   bool  // clears any active seenUndo entry (after :undo runs)
 	}
 	detailMsg struct {
 		issue       ports.Issue
@@ -435,7 +446,7 @@ func (m Model) loadCmd() tea.Cmd {
 		// sessionSince is the loaded last_seen_at for this session; refresh
 		// reuses it so merged items stay visible until the next session.
 		sessionSince := m.sessionSince
-		if sessionSince.IsZero() {
+		if !m.sessionStarted && sessionSince.IsZero() {
 			sessionSince = seen.LastSeenAt
 			// Mark the session open so the next session starts from now.
 			if opts.Seen != nil {
@@ -692,6 +703,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case statusClearMsg:
 		if msg.gen == m.statusGen {
 			m.status = ""
+			if !m.canUndoSeen() {
+				m.seenUndo = seenUndoState{}
+			}
 		}
 		return m, nil
 	case loadedMsg:
@@ -727,8 +741,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.restoreSelection(oldRow)
 			m.scrollToCursor()
 		}
-		if !msg.sessionSince.IsZero() && m.sessionSince.IsZero() {
+		if !m.sessionStarted {
 			m.sessionSince = msg.sessionSince
+			m.sessionStarted = true
 		}
 		var reviewCount, blockedCount, readyCount int
 		for _, s := range msg.sections {
@@ -773,6 +788,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err != nil {
 			return m, m.setStatus("Error: " + msg.err.Error())
+		}
+		if msg.clearUndo {
+			m.seenUndo = seenUndoState{}
+		} else if len(msg.undoNumbers) > 0 {
+			m.seenUndo = seenUndoState{
+				numbers:   append([]int(nil), msg.undoNumbers...),
+				expiresAt: m.now().Add(seenUndoTTL),
+			}
 		}
 		if msg.number > 0 && msg.number == m.conflictIssue {
 			m.conflictIssue = 0
@@ -987,6 +1010,32 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.inspectorFocus = false
+			bodyStartY := 2
+			if m.needsEnable {
+				bodyStartY = 3
+			}
+			bodyH := m.bodyHeight()
+			if msg.Y >= bodyStartY && msg.Y < bodyStartY+bodyH {
+				rows := m.visible()
+				screenIdx := msg.Y - bodyStartY
+				targetIdx := m.listTop + screenIdx
+				if m.listTop < len(rows) && rows[m.listTop].Item != nil {
+					if hi := m.headerRowIndex(rows, m.listTop); hi >= 0 && hi < m.listTop {
+						if screenIdx == 0 {
+							targetIdx = hi
+						} else {
+							targetIdx = m.listTop + screenIdx - 1
+						}
+					}
+				}
+				if targetIdx >= 0 && targetIdx < len(rows) && targetIdx != m.cursor {
+					m.cursor = targetIdx
+					m.previewOffset = 0
+					m.clampCursor()
+					m.scrollToCursor()
+					return m, m.loadPreviewForCurrent()
+				}
+			}
 			return m, nil
 		}
 	}
@@ -1275,6 +1324,8 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.setStatus(fmt.Sprintf("Agent: %s", m.agent))
 	case "s":
 		return m, m.startNewIssueInput()
+	case "C":
+		return m.confirmMarkAllMergedSeen()
 	}
 
 	row, ok := m.current()
@@ -1585,6 +1636,102 @@ func (m *Model) startReplyInput(it Item) tea.Cmd {
 	return tea.ShowCursor
 }
 
+func (m Model) canUndoSeen() bool {
+	return m.opts.Seen != nil && len(m.seenUndo.numbers) > 0 && m.now().Before(m.seenUndo.expiresAt)
+}
+
+func (m Model) visibleUnreadMergedNumbers() []int {
+	var confirmed map[int]bool
+	if m.opts.Seen != nil {
+		if st, err := m.opts.Seen.Load(); err == nil && st != nil {
+			confirmed = st.ConfirmedSet()
+		}
+	}
+	var out []int
+	seen := make(map[int]bool)
+	for i := range m.sections {
+		s := &m.sections[i]
+		if s.Kind != KindMerged {
+			continue
+		}
+		for _, it := range s.Items {
+			if m.hasFilterQuery() && !m.itemMatchesFilter(*s, it) {
+				continue
+			}
+			if confirmed[it.Number] || seen[it.Number] {
+				continue
+			}
+			seen[it.Number] = true
+			out = append(out, it.Number)
+		}
+	}
+	return out
+}
+
+func (m *Model) confirmMarkAllMergedSeen() (tea.Model, tea.Cmd) {
+	if m.opts.Seen == nil {
+		return *m, m.setStatus("Read-state tracking is not available")
+	}
+	nums := m.visibleUnreadMergedNumbers()
+	if len(nums) == 0 {
+		return *m, m.setStatus("No unread merged issues to mark as read")
+	}
+	m.openConfirm(confirmState{
+		tier:  confirmTierModerate,
+		title: fmt.Sprintf("Mark %d merged issue(s) as read?", len(nums)),
+		details: []string{
+			fmt.Sprintf("%d unread Merged item(s) will be marked as read.", len(nums)),
+			"You can undo this within 5 seconds using :undo.",
+		},
+		onConfirm: func(m *Model) tea.Cmd {
+			return m.markNumbersSeen(nums)
+		},
+	})
+	return *m, nil
+}
+
+func (m *Model) markNumbersSeen(nums []int) tea.Cmd {
+	if m.opts.Seen == nil {
+		return m.setStatus("Read-state tracking is not available")
+	}
+	if len(nums) == 0 {
+		return m.setStatus("No unread merged issues to mark as read")
+	}
+	return func() tea.Msg {
+		newly, err := m.opts.Seen.ConfirmBatch(nums)
+		if err != nil {
+			return doneMsg{err: err}
+		}
+		var status string
+		if len(nums) == 1 {
+			status = fmt.Sprintf("Confirmed #%d as read — run :undo to restore", nums[0])
+		} else {
+			status = fmt.Sprintf("Confirmed %d merged issues as read — run :undo to restore", len(nums))
+		}
+		return doneMsg{status: status, refresh: true, undoNumbers: newly}
+	}
+}
+
+func (m *Model) undoMarkSeen() tea.Cmd {
+	if !m.canUndoSeen() {
+		return m.setStatus("Nothing to undo")
+	}
+	nums := append([]int(nil), m.seenUndo.numbers...)
+	m.seenUndo = seenUndoState{}
+	return func() tea.Msg {
+		if err := m.opts.Seen.Unconfirm(nums...); err != nil {
+			return doneMsg{err: err}
+		}
+		var status string
+		if len(nums) == 1 {
+			status = fmt.Sprintf("Restored #%d to unread", nums[0])
+		} else {
+			status = fmt.Sprintf("Restored %d merged issues to unread", len(nums))
+		}
+		return doneMsg{status: status, refresh: true, clearUndo: true}
+	}
+}
+
 func (m *Model) markItemSeen(it Item) tea.Cmd {
 	if it.Kind != KindMerged {
 		return m.setStatus(fmt.Sprintf("#%d is not merged (c only marks merged issues as seen)", it.Number))
@@ -1598,10 +1745,16 @@ func (m *Model) markItemSeen(it Item) tea.Cmd {
 	}
 	m.pendingOps[number] = true
 	return func() tea.Msg {
-		if err := m.opts.Seen.Confirm(number); err != nil {
+		newly, err := m.opts.Seen.ConfirmBatch([]int{number})
+		if err != nil {
 			return doneMsg{err: err, number: number}
 		}
-		return doneMsg{status: fmt.Sprintf("Marked #%d as seen", number), refresh: true, number: number}
+		return doneMsg{
+			status:      fmt.Sprintf("Confirmed #%d as read — run :undo to restore", number),
+			refresh:     true,
+			number:      number,
+			undoNumbers: newly,
+		}
 	}
 }
 
@@ -2009,7 +2162,21 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) renderInputLine() string {
+func (m Model) styleInputCursor(ch string) string {
+	if m.theme != nil {
+		return m.theme.Cursor(ch)
+	}
+	return "\x1b[7m" + ch + "\x1b[0m"
+}
+
+// inputLayout wraps prompt + input text to terminal width w using go-runewidth,
+// returning at most maxInputLines (3) visible lines with a sliding window that
+// always keeps the caret line in view, plus the caret's 0-based line index
+// within the returned slice and its 1-based column.
+func (m Model) inputLayout(w int) (visible []string, caretLineInWin int, caretCol int) {
+	if w <= 0 {
+		w = 78
+	}
 	text := m.input.text
 	cursor := m.input.cursor
 	if cursor < 0 {
@@ -2019,51 +2186,129 @@ func (m Model) renderInputLine() string {
 		cursor = len(text)
 	}
 
-	before := string(text[:cursor])
-	var cur, after string
+	var allLines []string
+	var buf strings.Builder
+	used := 0
+	caretLine := 0
+	caretCol = 1
 
-	if cursor < len(text) {
-		ch := string(text[cursor])
-		if m.theme != nil {
-			cur = m.theme.Cursor(ch)
-		} else {
-			cur = "\x1b[7m" + ch + "\x1b[0m"
+	flush := func() {
+		allLines = append(allLines, buf.String())
+		buf.Reset()
+		used = 0
+	}
+
+	for _, r := range Sanitize(m.input.prompt) {
+		rw := runewidth.RuneWidth(r)
+		if used > 0 && used+rw > w {
+			flush()
 		}
-		after = string(text[cursor+1:])
-	} else {
-		if m.theme != nil {
-			cur = m.theme.Cursor(" ")
+		buf.WriteRune(r)
+		used += rw
+	}
+
+	for i, r := range text {
+		rw := runewidth.RuneWidth(r)
+		if used > 0 && used+rw > w {
+			flush()
+		}
+		if i == cursor {
+			caretLine = len(allLines)
+			caretCol = used + 1
+			buf.WriteString(m.styleInputCursor(string(r)))
 		} else {
-			cur = "\x1b[7m \x1b[0m"
+			buf.WriteRune(r)
+		}
+		used += rw
+	}
+
+	if cursor == len(text) {
+		if used > 0 && used+1 > w {
+			flush()
+		}
+		caretLine = len(allLines)
+		caretCol = used + 1
+		buf.WriteString(m.styleInputCursor(" "))
+	}
+
+	flush()
+	if len(allLines) == 0 {
+		allLines = []string{""}
+	}
+
+	winStart := 0
+	if len(allLines) > maxInputLines {
+		winStart = len(allLines) - maxInputLines
+		if caretLine < winStart {
+			winStart = caretLine
+		}
+		if caretLine >= winStart+maxInputLines {
+			winStart = caretLine - maxInputLines + 1
 		}
 	}
-	return m.input.prompt + before + cur + after
+	winEnd := min(len(allLines), winStart+maxInputLines)
+	visible = allLines[winStart:winEnd]
+	caretLineInWin = caretLine - winStart
+	if caretCol < 1 {
+		caretCol = 1
+	}
+	if caretCol > w {
+		caretCol = w
+	}
+	return visible, caretLineInWin, caretCol
 }
 
-// inputCaretPos returns the 1-based terminal row and column the input caret
-// occupies once the current frame is rendered. rendered is the view content
-// already written above the input line; the renderer drops lines from the
-// top when the frame is taller than the terminal, so the row is measured
-// against the visible tail (issue #160).
-func (m Model) inputCaretPos(rendered string, footerLines int) (row, col int) {
+func (m Model) inputLineCount() int {
+	if m.mode != modeInput {
+		return 1
+	}
+	lines, _, _ := m.inputLayout(m.screenWidth())
+	if len(lines) < 1 {
+		return 1
+	}
+	return len(lines)
+}
+
+func (m Model) renderInputLine() string {
+	lines, _, _ := m.inputLayout(m.screenWidth())
+	return strings.Join(lines, "\n")
+}
+
+// inputCaretRowCol returns the 1-based terminal row and column for the caret
+// inside a wrapped 1..3 line input block rendered immediately after rendered.
+// Bubble Tea v0.24 drops lines from the top when the frame exceeds m.height
+// (including the trailing newline), so the row is measured against the visible
+// tail (issue #160).
+func (m Model) inputCaretRowCol(rendered string, lineCount, caretLineInWin, caretCol, footerLines int) (row, col int) {
+	if lineCount < 1 {
+		lineCount = 1
+	}
 	row = strings.Count(rendered, "\n") + 1
-	// One more line follows the input line for the footer, plus the empty
-	// last line produced by the trailing newline of the view.
-	if total := row + footerLines + 1; m.height > 0 && total > m.height {
+	if total := row + lineCount - 1 + footerLines + 1; m.height > 0 && total > m.height {
 		row -= total - m.height
 	}
-	cur := m.input.cursor
-	if cur < 0 {
-		cur = 0
+	row += caretLineInWin
+	if row < 1 {
+		row = 1
 	}
-	if cur > len(m.input.text) {
-		cur = len(m.input.text)
+	if m.height > 0 && row > m.height {
+		row = m.height
 	}
-	col = 1 + cellWidth(m.input.prompt) + cellWidth(string(m.input.text[:cur]))
+	col = caretCol
+	if col < 1 {
+		col = 1
+	}
 	if m.width > 0 && col > m.width {
 		col = m.width
 	}
 	return row, col
+}
+
+// inputCaretPos returns the 1-based terminal row and column the input caret
+// occupies once the current frame is rendered.
+func (m Model) inputCaretPos(rendered string, footerLines int) (row, col int) {
+	lines, caretLine, caretCol := m.inputLayout(m.screenWidth())
+	return m.inputCaretRowCol(rendered, len(lines), caretLine, caretCol, footerLines)
 }
 
 func (m Model) updateDetail(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -2619,13 +2864,15 @@ func (m Model) viewList() string {
 	}
 
 	if m.mode == modeInput {
-		row, col := m.inputCaretPos(b.String(), footerLines)
+		inputLines, caretLine, caretCol := m.inputLayout(w)
+		row, col := m.inputCaretRowCol(b.String(), len(inputLines), caretLine, caretCol, footerLines)
 		m.caret.set(row, col)
-		inputLine := m.renderInputLine()
-		if m.theme != nil && m.theme.Mode() != ModePlain && m.theme.Profile() != termenv.Ascii {
-			inputLine = m.fillLine(inputLine, w, TokenBgCanvas)
+		for _, il := range inputLines {
+			if m.theme != nil && m.theme.Mode() != ModePlain && m.theme.Profile() != termenv.Ascii {
+				il = m.fillLine(il, w, TokenBgCanvas)
+			}
+			b.WriteString(il + "\n")
 		}
-		b.WriteString(inputLine + "\n")
 	} else if m.mode == modeFilter {
 		row, col := m.filterCaretPos(b.String(), footerLines)
 		m.caret.set(row, col)
@@ -2638,7 +2885,7 @@ func (m Model) viewList() string {
 }
 
 // bodyHeightFor is the number of body rows given the actual footer line count.
-// Fixed chrome is 4 lines: header(1) + colHdr(1) + ticker/input(1) + footer(1),
+// Fixed chrome is 4 lines: header(1) + colHdr(1) + ticker/input(1..3) + footer(1),
 // plus 1 line when the repository needsEnable notice is shown.
 func (m Model) bodyHeightFor(footerLines int) int {
 	if m.height <= 0 {
@@ -2647,7 +2894,11 @@ func (m Model) bodyHeightFor(footerLines int) int {
 		}
 		return 1
 	}
-	fixed := 3 + footerLines
+	inputLines := 1
+	if m.mode == modeInput {
+		inputLines = m.inputLineCount()
+	}
+	fixed := 2 + inputLines + footerLines
 	if m.needsEnable {
 		fixed++
 	}
