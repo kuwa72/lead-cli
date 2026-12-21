@@ -903,6 +903,7 @@ func TestInspectorOverview_ShowsEvidenceAndReviewSummary(t *testing.T) {
 	m, _ = Drain(m, m.loadCmd())
 	m = moveToIssue(t, m, KindNeedsReview, 7)
 
+	joined := strings.Join(splitPreviewPane(m), "")
 	v := m.View()
 	for _, want := range []string{
 		"Evidence & Status",
@@ -915,7 +916,7 @@ func TestInspectorOverview_ShowsEvidenceAndReviewSummary(t *testing.T) {
 		"4 files (+80/-12)",
 		"ISSUEBODY_MARKER",
 	} {
-		if !strings.Contains(v, want) {
+		if !strings.Contains(joined, want) {
 			t.Errorf("Overview missing %q:\n%s", want, v)
 		}
 	}
@@ -963,6 +964,7 @@ func TestInspectorOverview_BlockedShowsFailureReasonAndLogSummary(t *testing.T) 
 		m = press(t, m, "j")
 	}
 
+	joined := strings.Join(splitPreviewPane(m), "")
 	v := m.View()
 	for _, want := range []string{
 		"Evidence & Status",
@@ -975,7 +977,7 @@ func TestInspectorOverview_BlockedShowsFailureReasonAndLogSummary(t *testing.T) 
 		"$0.0250",
 		"blocked issue body",
 	} {
-		if !strings.Contains(v, want) {
+		if !strings.Contains(joined, want) {
 			t.Errorf("Blocked Overview missing %q:\n%s", want, v)
 		}
 	}

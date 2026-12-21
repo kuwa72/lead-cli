@@ -1,0 +1,40 @@
+lead - lead-cli  Blocked 2  Needs review 2  Running 1  Ready 1  Merged 1  Backlog 0                         * live 12:04
+   #Num Title                                         Age    PR S| #318  Blocked  [1:Overview] 2:Diff 3:Log             
+  v Blocked (2)                                                  | 認証トークン更新時のレースコンディション修正         
+>  #318 認証トークン更新時のレースコンディション修正  12m  #412 !| ! Blocked reason                                     
+   #304 ガードレール保護ファイル変更の確認待ち         1h  #398 !| 保護ファイル (AGENTS.md) への変更が検出されたため、自
+  v Needs review (2)                                             | 動マージを停止しました。                             
+   #325 Inbox の 80x24 クローム削減と Log 畳み込み     4m  #420 ?| Next: [a] Override/merge (confirm)  [t] Reply  [p] Lo
+   #321 設定画面を Theme トークン経由に統一            2h  #415 ?| g                                                    
+  v Running (1)                                                  | Evidence & Status: blocked  Attempts: 2              
+   #329 viewDetail の diff 色消失を修正  [ci]          1m  #422 ~| Agent: claude   x2   Phase: PR #412                  
+  v Ready (1)                                                    | 並列リフレッシュ時に旧トークンが上書きされる競合を mu
+   #330 ヘルプ画面のスクロール対応とキー自動生成       5m     - +| tex と generation カウンタで解消する。               
+  > Merged (1)                                                   | 単体テストとレース検出を実施済み。保護ファイル (AGENT
+  > Backlog (0)                                                  | S.md) への変更が含まれるため人間による確認が必要。   
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+                                                                 |                                                      
+[12:04:00] Synced 6 active (12 open in repo)                                                                     [L] Log
+[Enter] Open   [a] Override   [t] Reply   [p] Peek   [/] Filter   [:] Palette   [m] Mode: batch   [?] Help              

@@ -47,6 +47,7 @@ func (m *Model) openLogView() {
 func (m *Model) resumeLogFollow() {
 	m.logFollow = true
 	m.logNewSincePause = 0
+	m.bumpDataRev()
 	if m.mode == modeLog {
 		m.logOffset = max(0, len(m.logs)-m.logBodyHeight())
 	} else {
@@ -60,6 +61,7 @@ func (m *Model) switchToLogTab() {
 	m.logFollow = true
 	m.logNewSincePause = 0
 	m.previewLogLines = countLogLines(m.detailAgentLog)
+	m.bumpDataRev()
 }
 
 func (m Model) followBadge() (string, Token) {

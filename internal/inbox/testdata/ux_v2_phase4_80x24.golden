@@ -1,0 +1,24 @@
+lead - lead-cli  !2 ?2 ~1 +1                Running 1 / parallel 3  * live 12:04
+   Issue Title                                    Updated Agent   Tries     PR S
+  v Blocked (2)                                                                 
+>   #318 認証トークン更新時のレースコンディショ~      12m claude      2   #412 !
+    #304 ガードレール保護ファイル変更の確認待ち        1h codex       1   #398 !
+  v Needs review (2)                                                            
+    #325 Inbox の 80x24 クローム削減と Log 畳み~       4m agy         1   #420 ?
+    #321 設定画面を Theme トークン経由に統一           2h claude      1   #415 ?
+  v Running (1)                                                                 
+    #329 viewDetail の diff 色消失を修正  [ci]         1m claude      1   #422 ~
+  v Ready (1)                                                                   
+    #330 ヘルプ画面のスクロール対応とキー自動生成      5m -           -      - +
+  > Merged (1)                                                                  
+  Empty: Backlog(0)                                                             
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+[12:04:00] Synced 6 active (12 open in repo)                             [L] Log
+[Enter] Open   [a] Override   [t] Reply   [p] Peek   [/] Filter   [?] Help      

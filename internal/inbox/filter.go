@@ -86,6 +86,7 @@ func (m *Model) clearFilter() {
 	m.filterCursor = 0
 	m.filterActive = false
 	m.previewOffset = 0
+	m.bumpDataRev()
 	m.clampCursor()
 	m.scrollToCursor()
 }
@@ -94,6 +95,7 @@ func (m *Model) syncFilterQuery() {
 	m.filterQuery = string(m.filterInput)
 	m.filterActive = strings.TrimSpace(m.filterQuery) != ""
 	m.previewOffset = 0
+	m.bumpDataRev()
 	m.clampCursor()
 	m.scrollToCursor()
 }
