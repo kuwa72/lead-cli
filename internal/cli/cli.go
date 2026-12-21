@@ -43,6 +43,7 @@ import (
 	"github.com/kuwa72/lead-cli/internal/prompter"
 	"github.com/kuwa72/lead-cli/internal/repoconfig"
 	"github.com/kuwa72/lead-cli/internal/review"
+	"github.com/kuwa72/lead-cli/internal/risk"
 	"github.com/kuwa72/lead-cli/internal/scenario"
 	"github.com/kuwa72/lead-cli/internal/server"
 	"github.com/kuwa72/lead-cli/internal/setup"
@@ -475,6 +476,7 @@ $LEAD_SPEC_PROGRESS_INTERVAL; negative disables).`,
 	sayCmd.Flags().String("agent", "", "headless spec agent (default: $LEAD_SPEC_AGENT, then inbox settings, then agy)")
 	sayCmd.Flags().Bool("dry-run", false, "print the would-be issues; no gh mutation")
 	sayCmd.Flags().Bool("settled", false, "file validated issues as ready and freeze their scenarios (default: needs-review)")
+	sayCmd.Flags().Bool("auto-triage", false, "assess risk per draft: low-risk (risk:a) -> ready + frozen scenario, high-risk (risk:b) -> needs-review + reason comment")
 	sayCmd.Flags().Int("follow-up", 0, "file follow-up issue(s) for issue <n> (実機 NG); body references #<n>")
 	sayCmd.Flags().Int("redraft", 0, "rewrite issue <n>'s title/body from the one-liner and comment the change")
 
@@ -946,8 +948,26 @@ and ` + "`lead doctor`" + ` verification.`,
 	bootstrapCmd.Flags().Bool("dry-run", false, "print the bootstrap prompt and agent command without launching")
 
 	root.AddCommand(versionCmd, dispatchCmd, runCmd, resumeCmd, statusCmd, statsCmd, cleanCmd, peekCmd, stopCmd, finishCmd, postmergeCmd, reviewCmd, landCmd, bootstrapCmd, serverCmd, apiCmd, setupCmd, completionCmd, doctorCmd, updateCmd, enableCmd, disableCmd, lgtmCmd, unlgtmCmd)
+	triageCmd := &cobra.Command{
+		Use:   "triage [issue-number...]",
+		Short: "Assess issue risk and auto-start low-risk (risk:a) issues as ready",
+		Long: `Run deterministic, fail-closed risk assessment on the given issue(s),
+or on all open needs-review issues with --all (issue #359).
+
+Low-risk issues (risk:a) have their scenario frozen outside the worktree and
+move to ready (needs-review and risk:b removed). High-risk issues (risk:b)
+stay in needs-review with an explanatory comment (duplicate comments are
+suppressed). Existing risk:* labels are ignored during re-assessment.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTriage(cmd, deps, args)
+		},
+	}
+	triageCmd.Flags().Bool("all", false, "triage all open needs-review issues")
+	triageCmd.Flags().Bool("dry-run", false, "print triage verdicts without mutating GitHub or freezing scenarios")
+	triageCmd.Flags().Bool("json", false, "print structured JSON results")
+
 	root.AddCommand(sayCmd)
-	root.AddCommand(newCmd, readyCmd, grillCmd, scenarioCmd)
+	root.AddCommand(newCmd, readyCmd, grillCmd, triageCmd, scenarioCmd)
 	return root
 }
 
@@ -1042,7 +1062,9 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 				WorkDir:          root,
 				Repository:       deps.gitRunner().OriginURL(root),
 				FollowUp:         followUp,
-				AutoReady:        true,
+				AutoTriage:       true,
+				ProtectedPaths:   repoCfg.ProtectedPaths,
+				HighRiskPaths:    repoCfg.HighRiskPaths,
 				StateDir:         filepath.Dir(deps.stateFile()),
 				RepoSlug:         deps.repoSlug(),
 				ProgressInterval: progressInterval,
@@ -1052,14 +1074,23 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 		if err != nil {
 			return "", err
 		}
-		var nums []string
-		for _, c := range res.Created {
-			nums = append(nums, fmt.Sprintf("#%d", c.Number))
+		var readyNums, reviewNums []string
+		for i, c := range res.Created {
+			ref := fmt.Sprintf("#%d", c.Number)
+			if i < len(res.Assessments) && res.Assessments[i].AutoStart {
+				readyNums = append(readyNums, ref)
+			} else {
+				reviewNums = append(reviewNums, ref)
+			}
 		}
-		if res.Settled {
-			return fmt.Sprintf("Filed %s as ready", strings.Join(nums, ", ")), nil
+		switch {
+		case len(readyNums) > 0 && len(reviewNums) > 0:
+			return fmt.Sprintf("Filed %s as ready, %s as needs-review", strings.Join(readyNums, ", "), strings.Join(reviewNums, ", ")), nil
+		case len(readyNums) > 0:
+			return fmt.Sprintf("Filed %s as ready", strings.Join(readyNums, ", ")), nil
+		default:
+			return fmt.Sprintf("Filed %s as needs-review", strings.Join(reviewNums, ", ")), nil
 		}
-		return fmt.Sprintf("Filed %s as needs-review", strings.Join(nums, ", ")), nil
 	}
 	opts.Redraft = func(ctx context.Context, instruction string, number int) (string, error) {
 		progressInterval, _ := sayProgressInterval()
@@ -1084,7 +1115,9 @@ func runInbox(cmd *cobra.Command, deps Deps) error {
 				WorkDir:          root,
 				Repository:       deps.gitRunner().OriginURL(root),
 				Redraft:          number,
-				AutoReady:        true,
+				AutoTriage:       true,
+				ProtectedPaths:   repoCfg.ProtectedPaths,
+				HighRiskPaths:    repoCfg.HighRiskPaths,
 				StateDir:         filepath.Dir(deps.stateFile()),
 				RepoSlug:         deps.repoSlug(),
 				ProgressInterval: progressInterval,
@@ -1538,6 +1571,7 @@ func runSay(cmd *cobra.Command, deps Deps, oneLiner string) error {
 	}
 	dryRun, _ := flags.GetBool("dry-run")
 	settled, _ := flags.GetBool("settled")
+	autoTriageFlag, _ := flags.GetBool("auto-triage")
 	followUp, _ := flags.GetInt("follow-up")
 	redraft, _ := flags.GetInt("redraft")
 
@@ -1566,6 +1600,11 @@ func runSay(cmd *cobra.Command, deps Deps, oneLiner string) error {
 	if err != nil {
 		return fmt.Errorf("say: working directory: %w", err)
 	}
+	repoCfg, _, err := deps.loadRepoConfig(cwd)
+	if err != nil {
+		return fmt.Errorf("say: %w", err)
+	}
+	autoTriage := autoTriageFlag || repoconfig.EffectiveAutoStartLowRisk(cfg.AutoStartLowRisk, repoCfg.AutoStartLowRisk)
 	repo := deps.gitRunner().OriginURL(cwd)
 	r := &spec.Runner{
 		Gh:     deps.gh(),
@@ -1579,6 +1618,9 @@ func runSay(cmd *cobra.Command, deps Deps, oneLiner string) error {
 			Repository:       repo,
 			DryRun:           dryRun,
 			Settled:          settled,
+			AutoTriage:       autoTriage,
+			ProtectedPaths:   repoCfg.ProtectedPaths,
+			HighRiskPaths:    repoCfg.HighRiskPaths,
 			StateDir:         filepath.Dir(deps.stateFile()),
 			RepoSlug:         deps.repoSlug(),
 			FollowUp:         followUp,
@@ -1588,6 +1630,192 @@ func runSay(cmd *cobra.Command, deps Deps, oneLiner string) error {
 	}
 	_, err = r.Say(cmd.Context(), oneLiner)
 	return err
+}
+
+type triageItemResult struct {
+	Issue        int      `json:"issue"`
+	Title        string   `json:"title"`
+	Risk         string   `json:"risk"`
+	AutoStart    bool     `json:"auto_start"`
+	Action       string   `json:"action"`
+	Reasons      []string `json:"reasons,omitempty"`
+	MatchedPaths []string `json:"matched_paths,omitempty"`
+	Commented    bool     `json:"commented,omitempty"`
+}
+
+// runTriage implements `lead triage [issue-number...]` (issue #359).
+func runTriage(cmd *cobra.Command, deps Deps, args []string) error {
+	flags := cmd.Flags()
+	all, _ := flags.GetBool("all")
+	dryRun, _ := flags.GetBool("dry-run")
+	jsonOut, _ := flags.GetBool("json")
+
+	if all && len(args) > 0 {
+		return errors.New("triage: --all cannot be combined with explicit issue numbers")
+	}
+	if !all && len(args) == 0 {
+		return errors.New("triage: specify issue number(s) or --all")
+	}
+
+	cwd, err := deps.workDir()
+	if err != nil {
+		return fmt.Errorf("triage: working directory: %w", err)
+	}
+	repoCfg, _, err := deps.loadRepoConfig(cwd)
+	if err != nil {
+		return fmt.Errorf("triage: %w", err)
+	}
+
+	ctx := cmd.Context()
+	var numbers []int
+	if all {
+		summaries, err := deps.gh().ListByLabel(ctx, inbox.LabelNeedsReview)
+		if err != nil {
+			return fmt.Errorf("triage: list %s: %w", inbox.LabelNeedsReview, err)
+		}
+		for _, s := range summaries {
+			numbers = append(numbers, s.Number)
+		}
+	} else {
+		for _, raw := range args {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n <= 0 {
+				return fmt.Errorf("triage: invalid issue number %q", raw)
+			}
+			numbers = append(numbers, n)
+		}
+	}
+
+	stateDir := filepath.Dir(deps.stateFile())
+	repoSlug := deps.repoSlug()
+	results := make([]triageItemResult, 0, len(numbers))
+	for _, n := range numbers {
+		iss, err := deps.gh().View(ctx, n)
+		if err != nil {
+			return fmt.Errorf("triage: view #%d: %w", n, err)
+		}
+		a := risk.Assess(risk.Input{
+			Title:                   iss.Title,
+			Body:                    iss.Body,
+			Labels:                  iss.Labels,
+			ProtectedPaths:          repoCfg.ProtectedPaths,
+			HighRiskPaths:           repoCfg.HighRiskPaths,
+			IgnoreExistingRiskLabel: true,
+		})
+		item := triageItemResult{
+			Issue:        n,
+			Title:        iss.Title,
+			Risk:         a.Risk,
+			AutoStart:    a.AutoStart,
+			Reasons:      a.Reasons,
+			MatchedPaths: a.MatchedPaths,
+		}
+		if dryRun {
+			if a.AutoStart {
+				item.Action = "would-ready"
+			} else {
+				item.Action = "would-needs-review"
+			}
+			results = append(results, item)
+			continue
+		}
+
+		if a.AutoStart {
+			if _, err := scenario.EnsureFromIssue(stateDir, repoSlug, n, iss.Body); err != nil {
+				a = risk.Assessment{
+					Risk:      risk.RiskHigh,
+					AutoStart: false,
+					Reasons:   []string{"シナリオ凍結に失敗しました: " + err.Error()},
+				}
+				item.Risk = a.Risk
+				item.AutoStart = false
+				item.Reasons = a.Reasons
+			} else {
+				if !hasLabel(iss.Labels, risk.RiskLow) {
+					if err := deps.gh().IssueAddLabel(ctx, n, risk.RiskLow); err != nil {
+						return fmt.Errorf("triage #%d: add %s: %w", n, risk.RiskLow, err)
+					}
+				}
+				if !hasLabel(iss.Labels, inbox.LabelReady) {
+					if err := deps.gh().IssueAddLabel(ctx, n, inbox.LabelReady); err != nil {
+						return fmt.Errorf("triage #%d: add %s: %w", n, inbox.LabelReady, err)
+					}
+				}
+				if hasLabel(iss.Labels, inbox.LabelNeedsReview) {
+					if err := deps.gh().IssueRemoveLabel(ctx, n, inbox.LabelNeedsReview); err != nil {
+						return fmt.Errorf("triage #%d: remove %s: %w", n, inbox.LabelNeedsReview, err)
+					}
+				}
+				if hasLabel(iss.Labels, risk.RiskHigh) {
+					if err := deps.gh().IssueRemoveLabel(ctx, n, risk.RiskHigh); err != nil {
+						return fmt.Errorf("triage #%d: remove %s: %w", n, risk.RiskHigh, err)
+					}
+				}
+				item.Action = "ready"
+				results = append(results, item)
+				continue
+			}
+		}
+
+		// High-risk / fail-closed: keep needs-review + risk:b and post reason comment once.
+		if !hasLabel(iss.Labels, risk.RiskHigh) {
+			if err := deps.gh().IssueAddLabel(ctx, n, risk.RiskHigh); err != nil {
+				return fmt.Errorf("triage #%d: add %s: %w", n, risk.RiskHigh, err)
+			}
+		}
+		if !hasLabel(iss.Labels, inbox.LabelNeedsReview) {
+			if err := deps.gh().IssueAddLabel(ctx, n, inbox.LabelNeedsReview); err != nil {
+				return fmt.Errorf("triage #%d: add %s: %w", n, inbox.LabelNeedsReview, err)
+			}
+		}
+		if hasLabel(iss.Labels, inbox.LabelReady) {
+			if err := deps.gh().IssueRemoveLabel(ctx, n, inbox.LabelReady); err != nil {
+				return fmt.Errorf("triage #%d: remove %s: %w", n, inbox.LabelReady, err)
+			}
+		}
+		if hasLabel(iss.Labels, risk.RiskLow) {
+			if err := deps.gh().IssueRemoveLabel(ctx, n, risk.RiskLow); err != nil {
+				return fmt.Errorf("triage #%d: remove %s: %w", n, risk.RiskLow, err)
+			}
+		}
+		comment := risk.FormatComment(a)
+		comments, err := deps.gh().IssueComments(ctx, n)
+		if err != nil {
+			return fmt.Errorf("triage #%d: comments: %w", n, err)
+		}
+		if !hasDuplicateTriageComment(comments, comment) {
+			if err := deps.gh().IssueComment(ctx, n, comment); err != nil {
+				return fmt.Errorf("triage #%d: comment: %w", n, err)
+			}
+			item.Commented = true
+		}
+		item.Action = "needs-review"
+		results = append(results, item)
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(cmd.OutOrStdout())
+		enc.SetIndent("", "  ")
+		return enc.Encode(results)
+	}
+	for _, item := range results {
+		line := fmt.Sprintf("#%d  %s -> %s", item.Issue, item.Risk, item.Action)
+		if len(item.Reasons) > 0 {
+			line += "  (" + strings.Join(item.Reasons, "; ") + ")"
+		}
+		fmt.Fprintln(cmd.OutOrStdout(), line)
+	}
+	return nil
+}
+
+func hasDuplicateTriageComment(comments []ports.Comment, body string) bool {
+	want := strings.TrimSpace(body)
+	for i := len(comments) - 1; i >= 0; i-- {
+		if strings.Contains(comments[i].Body, risk.CommentMarker) {
+			return strings.TrimSpace(comments[i].Body) == want
+		}
+	}
+	return false
 }
 
 // runWorkTUI implements `lead run` without a number: embedded picker

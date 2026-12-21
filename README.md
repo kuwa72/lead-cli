@@ -52,10 +52,11 @@ Selecting an issue shows an `Evidence & Status` summary at the top of the previe
 | `lead dispatch` | hand `ready` issues to headless agents via a continuous worker pool (immediate slot refill, live watchdog/thrashing detection, structured retry handoff, quota failover) |
 | `lead status` | show active workflows and in-flight landings (CI / review / finish) |
 | `lead stats` | aggregate recorded runs (`FirstPassRate`, per-agent/failure-reason breakdown, `--suggest`) |
-| `lead say <one-liner>` | create `needs-review` issues from a one-liner (`--settled` files validated issues as `ready`) |
+| `lead say <one-liner>` | create `needs-review` issues from a one-liner (`--settled` files validated issues as `ready`; `--auto-triage` auto-starts low-risk `risk:a` drafts as `ready` and holds `risk:b` drafts in `needs-review`) |
 | `lead new` | create an issue from a validated template (`--ready` enqueues it directly) |
 | `lead ready <n>` | validate an existing issue body and move it to `ready` |
 | `lead grill <n>` | settle an issue body in `$EDITOR`, then validate and move it to `ready` |
+| `lead triage [n...]` | run fail-closed risk assessment (`--all`, `--dry-run`, `--json`): promote `risk:a` to `ready` with frozen scenario; hold `risk:b` in `needs-review` with reason comment |
 | `lead finish <n>` | wait CI, squash-merge the PR, and close the issue |
 | `lead postmerge <n>` | re-run the post-merge smoke; revert main and file an incident when it fails |
 | `lead review <pr>` | run an independent headless review with deterministic diff pre-checks (`BLOCKERS` / `ADVISORIES`); label `review:pass` / `review:needs-work` |
@@ -147,10 +148,11 @@ Settings view (`,` / `S`), but can be edited by hand.
 
 Repository-level settings can also be placed in `.lead.json` at the repository
 root (`verify_cmd`, `parallel`, `protected_paths`, `high_risk_paths`,
-`max_diff_files`, `max_diff_lines`, `scenario_timeout`, `agents`). To prevent
-unmerged PRs from weakening guardrails or injecting commands, `.lead.json` is
-read strictly from the base branch git object (`origin/<base>`), never from
-the PR branch or working tree, and `.lead.json` itself is a protected file.
+`max_diff_files`, `max_diff_lines`, `scenario_timeout`, `auto_start_low_risk`,
+`agents`). To prevent unmerged PRs from weakening guardrails or injecting
+commands, `.lead.json` is read strictly from the base branch git object
+(`origin/<base>`), never from the PR branch or working tree, and `.lead.json`
+itself is a protected file.
 
 Keys, types, defaults, and the environment variables that override them are
 documented in [docs/config.md](docs/config.md).

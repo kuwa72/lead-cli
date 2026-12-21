@@ -230,8 +230,10 @@ tr '\n' ' ' < "$GH_LOG" | grep -q 'issue create --title direct quick issue --bod
 LEAD_TEST_INBOX_KEYS='s,text:!add alert on zero stock,enter,q' "$tmp/lead" >/dev/null 2>&1 || fail "headless !s flow failed"
 grep -q 'add alert on zero stock' "$AGY_LOG" || fail "one-liner not passed to spec agent: $(cat "$AGY_LOG")"
 # --body contains a newline, so the argv record spans two log lines.
-tr '\n' ' ' < "$GH_LOG" | grep -q 'issue create --title fix(stock): warn on zero stock --body ## Acceptance - warns --label needs-review' \
-  || fail "s did not create a needs-review issue from the draft: $(cat "$GH_LOG")"
+tr '\n' ' ' < "$GH_LOG" | grep -q 'issue create --title fix(stock): warn on zero stock --body ## Acceptance - warns --label risk:b --label needs-review' \
+  || fail "s did not create a risk:b needs-review issue from the draft: $(cat "$GH_LOG")"
+grep -q 'lead-risk-triage' "$GH_LOG" \
+  || fail "s did not post the risk triage comment for the incomplete draft: $(cat "$GH_LOG")"
 
 # --- 11. n: 実機NG → 元 Issue 参照つき追い Issue --------------------------------------
 : > "$GH_LOG"; : > "$AGY_LOG"

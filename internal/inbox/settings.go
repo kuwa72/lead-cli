@@ -31,13 +31,14 @@ type AgentRoles struct {
 // launch path (issue #215); they are not editable from the settings UI, so
 // OnSettingsChange must preserve them when writing the file back.
 type Config struct {
-	Agent          string      `json:"agent"`
-	Agents         *AgentRoles `json:"agents,omitempty"`
-	AgentMode      string      `json:"agent_mode"`
-	IssueCreation  string      `json:"issue_creation"`
-	NotifyDisabled bool        `json:"notify_disabled"`
-	StallTimeout   string      `json:"stall_timeout,omitempty"`
-	MaxRuntime     string      `json:"max_runtime,omitempty"`
+	Agent            string      `json:"agent"`
+	Agents           *AgentRoles `json:"agents,omitempty"`
+	AgentMode        string      `json:"agent_mode"`
+	IssueCreation    string      `json:"issue_creation"`
+	NotifyDisabled   bool        `json:"notify_disabled"`
+	AutoStartLowRisk bool        `json:"auto_start_low_risk,omitempty"`
+	StallTimeout     string      `json:"stall_timeout,omitempty"`
+	MaxRuntime       string      `json:"max_runtime,omitempty"`
 }
 
 // SpecAgent returns the spec AI's agent: agents.spec, else the shared agent.
