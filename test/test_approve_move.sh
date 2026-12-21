@@ -85,7 +85,7 @@ cd "$repo"
 # Ready section (it carried the `ready` label all along — it used to fall
 # through to Backlog because no Ready section existed).
 : > "$GH_LOG"
-out="$(LEAD_TEST_INBOX_KEYS=a,q "$tmp/lead" 2>&1)" || fail "headless a,q exited non-zero: $out"
+out="$(LEAD_TEST_INBOX_KEYS=j,j,a,q "$tmp/lead" 2>&1)" || fail "headless j,j,a,q exited non-zero: $out"
 
 grep -qxF 'GH issue edit 7 --remove-label needs-review' "$GH_LOG" || fail "needs-review not removed: $(cat "$GH_LOG")"
 grep -qxF 'GH issue edit 7 --add-label ready' "$GH_LOG" || fail "ready not added: $(cat "$GH_LOG")"

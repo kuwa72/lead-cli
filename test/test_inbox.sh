@@ -144,7 +144,7 @@ case "$ver_out" in *lead*) ;; *) fail "lead --version output unexpected: $ver_ou
 
 # --- 2. a: approve first needs-review issue (7) ------------------------------------
 : > "$GH_LOG"
-out="$(LEAD_TEST_INBOX_KEYS=a,q "$tmp/lead" 2>&1)" || fail "headless a,q exited non-zero: $out"
+out="$(LEAD_TEST_INBOX_KEYS=j,j,a,q "$tmp/lead" 2>&1)" || fail "headless j,j,a,q exited non-zero: $out"
 grep -qxF 'GH issue list --state open --label needs-review --limit 300 --json number,title,updatedAt,parent,blockedBy' "$GH_LOG" \
   || fail "needs-review listing argv wrong: $(cat "$GH_LOG")"
 grep -qxF 'GH issue list --state open --label blocked --limit 300 --json number,title,updatedAt,parent,blockedBy' "$GH_LOG" \
@@ -155,20 +155,20 @@ grep -q 'issue close' "$GH_LOG" && fail "approve must not close"
 case "$out" in *"acme/widgets"*"#7"*) ;; *) fail "screen lacks repo header / issue row: $out";; esac
 case "$out" in *"Blocked (1)"*"#9"*) ;; *) fail "blocked section missing: $out";; esac
 
-# --- 3. j,a: approve second issue (8) --------------------------------------------
+# --- 3. j,j,j,a: approve second issue (8) ----------------------------------------
 : > "$GH_LOG"
-LEAD_TEST_INBOX_KEYS=j,a,q "$tmp/lead" >/dev/null 2>&1 || fail "headless j,a,q failed"
+LEAD_TEST_INBOX_KEYS=j,j,j,a,q "$tmp/lead" >/dev/null 2>&1 || fail "headless j,j,j,a,q failed"
 grep -qxF 'GH issue edit 8 --add-label ready' "$GH_LOG" || fail "second issue not approved: $(cat "$GH_LOG")"
-grep -q 'edit 7 ' "$GH_LOG" && fail "first issue touched by j,a"
+grep -q 'edit 7 ' "$GH_LOG" && fail "first issue touched by j,j,j,a"
 
-# --- 4. a on blocked issue (9): no label change ----------------------------------
+# --- 4. a on blocked issue (9): opens confirm modal, q cancels without edits ----
 : > "$GH_LOG"
-LEAD_TEST_INBOX_KEYS=j,j,a,q "$tmp/lead" >/dev/null 2>&1 || fail "headless j,j,a,q failed"
-grep -q 'issue edit' "$GH_LOG" && fail "blocked issue must not be approved: $(cat "$GH_LOG")"
+LEAD_TEST_INBOX_KEYS=a,q "$tmp/lead" >/dev/null 2>&1 || fail "headless a,q failed"
+grep -q 'issue edit' "$GH_LOG" && fail "blocked issue must not be approved without confirm: $(cat "$GH_LOG")"
 
-# --- 5. x with reason: comment then close -----------------------------------------
+# --- 5. x with reason: confirm (y) then comment then close -----------------------
 : > "$GH_LOG"
-LEAD_TEST_INBOX_KEYS='x,text:duplicate of #3,enter,q' "$tmp/lead" >/dev/null 2>&1 || fail "headless x flow failed"
+LEAD_TEST_INBOX_KEYS='j,j,x,text:duplicate of #3,enter,y,q' "$tmp/lead" >/dev/null 2>&1 || fail "headless x flow failed"
 grep -qxF 'GH issue comment 7 --body duplicate of #3' "$GH_LOG" || fail "reject comment wrong: $(cat "$GH_LOG")"
 grep -qxF 'GH issue close 7' "$GH_LOG" || fail "reject did not close"
 c_line="$(grep -n 'issue comment 7' "$GH_LOG" | cut -d: -f1)"
@@ -177,7 +177,7 @@ x_line="$(grep -n 'issue close 7' "$GH_LOG" | cut -d: -f1)"
 
 # --- 6. t on blocked issue: comment and unblock to ready --------------------------
 : > "$GH_LOG"
-LEAD_TEST_INBOX_KEYS='j,j,j,t,text:retry with -race,enter,q' "$tmp/lead" >/dev/null 2>&1 || fail "headless t flow failed"
+LEAD_TEST_INBOX_KEYS='t,text:retry with -race,enter,q' "$tmp/lead" >/dev/null 2>&1 || fail "headless t flow failed"
 grep -qxF 'GH issue comment 9 --body retry with -race' "$GH_LOG" || fail "t comment wrong: $(cat "$GH_LOG")"
 grep -q 'issue close' "$GH_LOG" && fail "t must not close"
 grep -qxF 'GH issue edit 9 --remove-label blocked' "$GH_LOG" || fail "t did not remove blocked: $(cat "$GH_LOG")"
@@ -185,7 +185,7 @@ grep -qxF 'GH issue edit 9 --add-label ready' "$GH_LOG" || fail "t did not add r
 
 # --- 7. e: $EDITOR edits body, then body update + approve --------------------------
 : > "$GH_LOG"; : > "$EDITOR_LOG"; rm -f "$GH_STDIN"
-LEAD_TEST_INBOX_KEYS=e,q "$tmp/lead" >/dev/null 2>&1 || fail "headless e flow failed"
+LEAD_TEST_INBOX_KEYS=j,j,e,q "$tmp/lead" >/dev/null 2>&1 || fail "headless e flow failed"
 grep -q '^<' "$EDITOR_LOG" || fail "editor was not invoked"
 grep -qxF 'GH issue view 7 --json number,title,body,state,labels' "$GH_LOG" || fail "e did not fetch body: $(cat "$GH_LOG")"
 grep -qxF 'GH issue edit 7 --body-file -' "$GH_LOG" || fail "body not updated via stdin: $(cat "$GH_LOG")"
@@ -203,7 +203,7 @@ grep -q 'issue edit\|issue comment\|issue close' "$GH_LOG" && fail "r must not t
 
 # --- 9. o: browser; enter: detail fetch --------------------------------------------
 : > "$GH_LOG"; : > "$BROWSER_LOG"
-LEAD_TEST_INBOX_KEYS=o,enter,esc,q "$tmp/lead" >/dev/null 2>&1 || fail "headless o/enter failed"
+LEAD_TEST_INBOX_KEYS=j,j,o,enter,esc,q "$tmp/lead" >/dev/null 2>&1 || fail "headless o/enter failed"
 grep -qxF 'GH issue view 7 --json url' "$GH_LOG" || fail "o did not fetch the issue URL: $(cat "$GH_LOG")"
 grep -qxF '<https://github.com/acme/widgets/issues/7>' "$BROWSER_LOG" \
   || fail "o opener did not receive the URL: $(cat "$BROWSER_LOG")"
@@ -212,7 +212,7 @@ grep -qxF 'GH issue view 7 --json number,title,body,state,labels' "$GH_LOG" || f
 
 # --- 9.5. enter on blocked issue with linked PR: shows issue body + PR checklist ----
 : > "$GH_LOG"
-out="$(LEAD_TEST_INBOX_KEYS='j,j,j,enter' "$tmp/lead" 2>&1)" || fail "headless detail with PR failed"
+out="$(LEAD_TEST_INBOX_KEYS='enter' "$tmp/lead" 2>&1)" || fail "headless detail with PR failed"
 case "$out" in *"## Acceptance"*) ;; *) fail "detail missing issue body: $out";; esac
 case "$out" in *"PR body"*) ;; *) fail "detail missing PR header: $out";; esac
 case "$out" in *"- [ ] task A"*) ;; *) fail "detail missing PR checklist: $out";; esac
@@ -237,7 +237,7 @@ grep -q 'lead-risk-triage' "$GH_LOG" \
 
 # --- 11. n: 実機NG → 元 Issue 参照つき追い Issue --------------------------------------
 : > "$GH_LOG"; : > "$AGY_LOG"
-LEAD_TEST_INBOX_KEYS='n,text:still broken on main,enter,q' "$tmp/lead" >/dev/null 2>&1 || fail "headless n flow failed"
+LEAD_TEST_INBOX_KEYS='j,j,n,text:still broken on main,enter,q' "$tmp/lead" >/dev/null 2>&1 || fail "headless n flow failed"
 grep -qxF 'GH issue view 7 --json number,title,body,state,labels' "$GH_LOG" \
   || fail "n did not fetch the parent issue: $(cat "$GH_LOG")"
 grep -q 'issue create' "$GH_LOG" || fail "n did not create a follow-up issue"
@@ -246,13 +246,13 @@ tr '\n' ' ' < "$GH_LOG" | grep -q 'issue create.*#7' \
 
 # --- 12. p under HERDR_ENV=1: pager (less) opens the log, herdr stays silent ---
 : > "$HERDR_LOG"; : > "$PAGER_LOG"
-HERDR_ENV=1 PAGER= LEAD_TEST_INBOX_KEYS='j,j,j,p,q' "$tmp/lead" >/dev/null 2>&1 || fail "headless p failed"
+HERDR_ENV=1 PAGER= LEAD_TEST_INBOX_KEYS='p,q' "$tmp/lead" >/dev/null 2>&1 || fail "headless p failed"
 [ ! -s "$HERDR_LOG" ] || fail "p must not invoke herdr: $(cat "$HERDR_LOG")"
 grep -qxF '</logs/issue-9.log>' "$PAGER_LOG" || fail "p did not open the log via pager: $(cat "$PAGER_LOG")"
 
 # --- 13. p without herdr env: same pager path ------------------------------------
 : > "$PAGER_LOG"
-LEAD_TEST_INBOX_KEYS='j,j,j,p,q' PAGER= "$tmp/lead" >/dev/null 2>&1 || fail "headless p pager failed"
+LEAD_TEST_INBOX_KEYS='p,q' PAGER= "$tmp/lead" >/dev/null 2>&1 || fail "headless p pager failed"
 grep -qxF '</logs/issue-9.log>' "$PAGER_LOG" || fail "p did not open the log via $PAGER/less: $(cat "$PAGER_LOG")"
 
 # --- 14. unknown key token is an error ------------------------------------------------
@@ -260,7 +260,7 @@ LEAD_TEST_INBOX_KEYS=bogus-key "$tmp/lead" >/dev/null 2>&1 && fail "unknown key 
 
 # --- 14.5. header selection and per-section toggle ----------------------------------
 : > "$GH_LOG"
-out="$(LEAD_TEST_INBOX_KEYS='up,enter,q' "$tmp/lead" 2>&1)" || fail "header toggle failed"
+out="$(LEAD_TEST_INBOX_KEYS='j,enter,q' "$tmp/lead" 2>&1)" || fail "header toggle failed"
 case "$out" in *"▸ Needs review (2)"*|*"> Needs review (2)"*) ;; *) fail "review header not collapsed: $out";; esac
 grep -qE 'issue view|issue edit|issue close|issue comment' "$GH_LOG" && fail "header enter must not call gh issue: $(cat "$GH_LOG")"
 
@@ -279,7 +279,7 @@ grep -q 'issue list --state closed' "$GH_LOG" || fail "ListMergedSince not calle
 cat > "$seen_dir/inbox-seen.json" <<'EOF'
 {"last_seen_at":"2026-09-09T00:00:00Z","confirmed":[],"help_shown":true}
 EOF
-out="$(LEAD_TEST_INBOX_KEYS='z,j,j,j,j,j,j,c,q' "$tmp/lead" 2>&1)" || fail "headless c on merged failed"
+out="$(LEAD_TEST_INBOX_KEYS='z,j,j,j,j,j,j,j,c,q' "$tmp/lead" 2>&1)" || fail "headless c on merged failed"
 case "$out" in *"Merged (0)"*) ;; *) fail "merged issue still shown after c: $out";; esac
 case "$out" in *"Marked #42 as seen"*) ;; *) fail "c status missing: $out";; esac
 grep -q '42' "$seen_dir/inbox-seen.json" || fail "inbox-seen not updated: $(cat "$seen_dir/inbox-seen.json")"
@@ -296,9 +296,9 @@ out="$(LEAD_TEST_INBOX_KEYS='q' "$tmp/lead" 2>&1)" || fail "headless second laun
 case "$out" in *"Inbox actions"*) fail "help unexpectedly shown on second launch: $out";; esac
 case "$out" in *"[Enter] Open"*"[?] Help"*) ;; *) fail "list footer labels missing: $out";; esac
 
-# --- 18. organized help uses outcome-oriented Japanese labels ----------------
+# --- 18. organized help uses outcome-oriented labels -------------------------
 out="$(LEAD_TEST_INBOX_KEYS='?' "$tmp/lead" 2>&1)" || fail "explicit help failed"
-for label in "Issue actions" "Peek agent log" "Mark as seen" "Global" "Move" "Enter/space" "z/Tab" "[p] Peek" "[s] New issue" "[n] Report bug" "[c] Mark as seen" "[?] Toggle this help"; do
+for label in "Issue actions" "Peek agent log" "Mark as seen" "Global" "Move" "Enter/space" "[Tab]" "[z]" "[p] Peek" "[s] New issue" "[n] Report bug" "[c] Mark as seen" "[?] Toggle this help"; do
   case "$out" in *"$label"*) ;; *) fail "help missing $label: $out";; esac
 done
 

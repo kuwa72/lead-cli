@@ -37,30 +37,30 @@ func TestBuild_SectionsFromLabelsAndState(t *testing.T) {
 		t.Fatalf("Build returned %d sections, want 6", len(got))
 	}
 	kinds := []Kind{got[0].Kind, got[1].Kind, got[2].Kind, got[3].Kind, got[4].Kind, got[5].Kind}
-	if want := []Kind{KindNeedsReview, KindBlocked, KindReady, KindMerged, KindRunning, KindBacklog}; !reflect.DeepEqual(kinds, want) {
+	if want := []Kind{KindBlocked, KindNeedsReview, KindRunning, KindReady, KindMerged, KindBacklog}; !reflect.DeepEqual(kinds, want) {
 		t.Fatalf("section order = %v, want %v", kinds, want)
 	}
-	if nums := numbers(got[0]); !reflect.DeepEqual(nums, []int{92, 93}) {
-		t.Errorf("needs-review = %v, want [92 93]", nums)
-	}
-	if nums := numbers(got[1]); !reflect.DeepEqual(nums, []int{88}) {
+	if nums := numbers(got[0]); !reflect.DeepEqual(nums, []int{88}) {
 		t.Errorf("blocked = %v, want [88] (92 must stay in needs-review only)", nums)
 	}
-	b := got[1].Items[0]
+	b := got[0].Items[0]
 	if b.Agent != "claude" || b.Attempts != 3 || b.LogPath != "/logs/issue-88.log" {
 		t.Errorf("blocked item not enriched from state: %+v", b)
 	}
-	if nums := numbers(got[3]); !reflect.DeepEqual(nums, []int{60, 61}) {
-		t.Errorf("merged = %v, want [60 61]", nums)
+	if nums := numbers(got[1]); !reflect.DeepEqual(nums, []int{92, 93}) {
+		t.Errorf("needs-review = %v, want [92 93]", nums)
 	}
-	if nums := numbers(got[4]); !reflect.DeepEqual(nums, []int{70}) {
+	if nums := numbers(got[2]); !reflect.DeepEqual(nums, []int{70}) {
 		t.Errorf("running = %v, want [70]", nums)
 	}
-	if got[4].Items[0].Agent != "agy" || got[4].Items[0].Branch != "issue/70-x" {
-		t.Errorf("running item lacks agent/branch: %+v", got[4].Items[0])
+	if got[2].Items[0].Agent != "agy" || got[2].Items[0].Branch != "issue/70-x" {
+		t.Errorf("running item lacks agent/branch: %+v", got[2].Items[0])
 	}
-	if got[0].Collapsed || got[1].Collapsed || got[2].Collapsed || !got[3].Collapsed || got[4].Collapsed || !got[5].Collapsed {
-		t.Errorf("collapsed flags: %v %v %v %v %v %v, want false false false true false true", got[0].Collapsed, got[1].Collapsed, got[2].Collapsed, got[3].Collapsed, got[4].Collapsed, got[5].Collapsed)
+	if nums := numbers(got[4]); !reflect.DeepEqual(nums, []int{60, 61}) {
+		t.Errorf("merged = %v, want [60 61]", nums)
+	}
+	if got[0].Collapsed || got[1].Collapsed || got[2].Collapsed || got[3].Collapsed || !got[4].Collapsed || !got[5].Collapsed {
+		t.Errorf("collapsed flags: %v %v %v %v %v %v, want false false false false true true", got[0].Collapsed, got[1].Collapsed, got[2].Collapsed, got[3].Collapsed, got[4].Collapsed, got[5].Collapsed)
 	}
 }
 
@@ -167,6 +167,7 @@ func assertModelInvariants(t *testing.T, m Model) {
 
 func TestKeyA_ApprovesNeedsReviewIssue(t *testing.T) {
 	gh, _, m := newFixture(t)
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	m = press(t, m, "a")
 	if want := []testutil.LabelCall{{Number: 7, Label: LabelNeedsReview}}; !reflect.DeepEqual(gh.RemovedLabels, want) {
 		t.Errorf("RemovedLabels = %+v, want %+v", gh.RemovedLabels, want)
@@ -185,6 +186,7 @@ func TestKeyA_ApprovesNeedsReviewIssue(t *testing.T) {
 func TestKeyA_MovesCursorThenApprovesSecond(t *testing.T) {
 	gh, _, m := newFixture(t)
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "second body", State: "OPEN"}
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	m = press(t, m, "j", "a")
 	if want := []testutil.LabelCall{{Number: 8, Label: LabelReady}}; !reflect.DeepEqual(gh.AddedLabels, want) {
 		t.Errorf("AddedLabels = %+v, want %+v", gh.AddedLabels, want)
@@ -194,7 +196,8 @@ func TestKeyA_MovesCursorThenApprovesSecond(t *testing.T) {
 
 func TestKeyA_OnBlockedIssueDoesNothingToGitHub(t *testing.T) {
 	gh, _, m := newFixture(t)
-	m = press(t, m, "j", "j", "j", "a") // 7 → 8 → header → 9 (blocked)
+	m.cursor = m.rowIndex(KindBlocked, 9)
+	m = press(t, m, "a") // #9 (blocked) without OverrideBlocked configured
 	if len(gh.AddedLabels)+len(gh.RemovedLabels) != 0 {
 		t.Errorf("blocked issue must not be approved: added=%+v removed=%+v", gh.AddedLabels, gh.RemovedLabels)
 	}
@@ -236,6 +239,7 @@ func TestKeyA_ApprovesBacklogIssue(t *testing.T) {
 
 func TestKeyE_EditsBodyInEditorThenApproves(t *testing.T) {
 	gh, sh, m := newFixture(t)
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	sh.OnExec = func(c *exec.Cmd) error {
 		path := c.Args[len(c.Args)-1]
 		raw, err := os.ReadFile(path)
@@ -263,6 +267,7 @@ func TestKeyE_EditsBodyInEditorThenApproves(t *testing.T) {
 
 func TestKeyE_EditorFailureLeavesIssueUntouched(t *testing.T) {
 	gh, sh, m := newFixture(t)
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	sh.OnExec = func(*exec.Cmd) error { return errors.New("editor exited 1") }
 	m = press(t, m, "e")
 	if len(gh.EditedBodies)+len(gh.AddedLabels)+len(gh.RemovedLabels) != 0 {
@@ -275,7 +280,8 @@ func TestKeyE_EditorFailureLeavesIssueUntouched(t *testing.T) {
 
 func TestKeyX_RejectWithReasonCommentsThenCloses(t *testing.T) {
 	gh, _, m := newFixture(t)
-	m = press(t, m, "x", "text:duplicate of #3", "enter")
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
+	m = press(t, m, "x", "text:duplicate of #3", "enter", "y")
 	if want := []testutil.IssueComment{{Number: 7, Body: "duplicate of #3"}}; !reflect.DeepEqual(gh.Comments, want) {
 		t.Errorf("Comments = %+v, want %+v", gh.Comments, want)
 	}
@@ -287,7 +293,8 @@ func TestKeyX_RejectWithReasonCommentsThenCloses(t *testing.T) {
 
 func TestKeyX_EmptyReasonClosesWithoutComment(t *testing.T) {
 	gh, _, m := newFixture(t)
-	press(t, m, "x", "enter")
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
+	press(t, m, "x", "enter", "y")
 	if len(gh.Comments) != 0 || !reflect.DeepEqual(gh.Closed, []int{7}) {
 		t.Errorf("Comments=%+v Closed=%v, want no comment and Closed=[7]", gh.Comments, gh.Closed)
 	}
@@ -303,7 +310,8 @@ func TestKeyX_EscCancels(t *testing.T) {
 
 func TestKeyT_PostsOneLineComment(t *testing.T) {
 	gh, _, m := newFixture(t)
-	m = press(t, m, "j", "j", "j", "t", "text:retry with -race", "enter") // on blocked #9
+	m.cursor = m.rowIndex(KindBlocked, 9)
+	m = press(t, m, "t", "text:retry with -race", "enter") // on blocked #9
 	if want := []testutil.IssueComment{{Number: 9, Body: "retry with -race"}}; !reflect.DeepEqual(gh.Comments, want) {
 		t.Errorf("Comments = %+v, want %+v", gh.Comments, want)
 	}
@@ -315,6 +323,7 @@ func TestKeyT_PostsOneLineComment(t *testing.T) {
 
 func TestKeyT_BackspaceEditsInput(t *testing.T) {
 	gh, _, m := newFixture(t)
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	press(t, m, "t", "text:abcd", "backspace", "backspace", "text:x", "enter")
 	if want := []testutil.IssueComment{{Number: 7, Body: "abx"}}; !reflect.DeepEqual(gh.Comments, want) {
 		t.Errorf("Comments = %+v, want %+v", gh.Comments, want)
@@ -323,6 +332,7 @@ func TestKeyT_BackspaceEditsInput(t *testing.T) {
 
 func TestKeyO_OpensBrowser(t *testing.T) {
 	gh, _, m := newFixture(t)
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	press(t, m, "o")
 	if !reflect.DeepEqual(gh.Browsed, []int{7}) {
 		t.Errorf("Browsed = %v, want [7]", gh.Browsed)
@@ -342,6 +352,7 @@ func TestKeyR_OpensAgentsMdInEditor(t *testing.T) {
 
 func TestEnter_ShowsBodyFullscreenAndEscReturns(t *testing.T) {
 	gh, _, m := newFixture(t)
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	m = press(t, m, "enter")
 	if !reflect.DeepEqual(gh.ViewCalls, []int{7}) {
 		t.Fatalf("ViewCalls = %v, want [7]", gh.ViewCalls)
@@ -359,7 +370,7 @@ func TestEnter_ShowsBodyFullscreenAndEscReturns(t *testing.T) {
 func TestDetail_MergesPrBody(t *testing.T) {
 	gh, _, m := newFixture(t)
 	gh.PrBodies = map[int]string{11: "## Acceptance\n- [ ] task A\n- [x] task B\n"}
-	m.cursor = 4 // blocked #9
+	m.cursor = m.rowIndex(KindBlocked, 9) // blocked #9
 	m = press(t, m, "enter")
 	if !reflect.DeepEqual(gh.ViewCalls, []int{9}) {
 		t.Fatalf("ViewCalls = %v, want [9]", gh.ViewCalls)
@@ -388,10 +399,10 @@ func TestBuild_EnrichesLogFromState(t *testing.T) {
 	}
 	blocked := []ports.IssueSummary{{Number: 88, Title: "stuck"}}
 	got := Build(nil, blocked, nil, nil, wfs)
-	if len(got[1].Items) != 1 {
-		t.Fatalf("blocked section = %d items, want 1", len(got[1].Items))
+	if len(got[0].Items) != 1 {
+		t.Fatalf("blocked section = %d items, want 1", len(got[0].Items))
 	}
-	it := got[1].Items[0]
+	it := got[0].Items[0]
 	if it.LogPath != "/logs/88.log" {
 		t.Errorf("item not enriched: log=%q", it.LogPath)
 	}
@@ -399,6 +410,7 @@ func TestBuild_EnrichesLogFromState(t *testing.T) {
 
 func TestKeyP_OnlyRunningOrBlockedAgents(t *testing.T) {
 	_, sh, m := newFixture(t)
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	m = press(t, m, "p")
 	if len(sh.Calls) != 0 {
 		t.Errorf("p on needs-review must not exec a pager: %+v", sh.Calls)
@@ -416,7 +428,8 @@ func TestKeyP_NoLogShowsStatus(t *testing.T) {
 	}
 	// Reload so the cleared log is reflected.
 	m, _ = Drain(m, m.loadCmd())
-	m = press(t, m, "j", "j", "j", "p")
+	m.cursor = m.rowIndex(KindBlocked, 9)
+	m = press(t, m, "p")
 	if !strings.Contains(m.View(), "has no agent log") {
 		t.Errorf("p without log should show a status message, got:\n%s", m.View())
 	}
@@ -431,7 +444,8 @@ func TestKeyP_OpensLogInPagerNeverHerdr(t *testing.T) {
 
 	_, sh, m := newFixture(t)
 	sh.OnExec = func(c *exec.Cmd) error { return c.Run() }
-	m = press(t, m, "j", "j", "j", "p")
+	m.cursor = m.rowIndex(KindBlocked, 9)
+	m = press(t, m, "p")
 
 	if want := [][]string{{"less", "/logs/issue-9.log"}}; !reflect.DeepEqual(sh.Calls, want) {
 		t.Errorf("shell calls = %v, want %v", sh.Calls, want)
@@ -458,7 +472,7 @@ func TestKeyP_RunningWithoutLogShowsStatus(t *testing.T) {
 	}
 	m, _ = Drain(m, m.loadCmd())
 	m.expanded = true
-	m.cursor = 8 // running #70 (Ready header sits between Blocked and Merged)
+	m.cursor = m.rowIndex(KindRunning, 70)
 	m = press(t, m, "p")
 	if !strings.Contains(m.View(), "#70 has no agent log") {
 		t.Errorf("status should explain the missing log, got:\n%s", m.View())
@@ -471,7 +485,8 @@ func TestKeyP_UsesPAGERWhenSet(t *testing.T) {
 
 	_, sh, m := newFixture(t)
 	sh.OnExec = func(c *exec.Cmd) error { return c.Run() }
-	m = press(t, m, "j", "j", "j", "p")
+	m.cursor = m.rowIndex(KindBlocked, 9)
+	m = press(t, m, "p")
 
 	if want := [][]string{{"fake-pager", "--flag", "/logs/issue-9.log"}}; !reflect.DeepEqual(sh.Calls, want) {
 		t.Errorf("shell calls = %v, want %v", sh.Calls, want)
@@ -584,7 +599,8 @@ func TestKeyN_FilesFollowUpReferencingSelectedIssue(t *testing.T) {
 	_, _, m := newFixture(t)
 	var calls []sayCall
 	m.opts.Say = fakeSay(&calls)
-	press(t, m, "j", "j", "j", "n", "text:still broken on main", "enter") // on blocked #9
+	m.cursor = m.rowIndex(KindBlocked, 9)
+	press(t, m, "n", "text:still broken on main", "enter") // on blocked #9
 	if want := []sayCall{{OneLiner: "still broken on main", FollowUp: 9}}; !reflect.DeepEqual(calls, want) {
 		t.Errorf("Say calls = %+v, want %+v (n must pass the selected issue as followUp)", calls, want)
 	}
@@ -617,12 +633,12 @@ func TestFooter_ContextDependentActions(t *testing.T) {
 	want := map[Kind]string{
 		KindNeedsReview: "[Enter] Open   [a] Approve   [t] Reply   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
 		KindBacklog:     "[Enter] Open   [a] Approve   [t] Reply   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
-		KindBlocked:     "[Enter] Open   [t] Reply   [p] Peek   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
+		KindBlocked:     "[Enter] Open   [a] Override   [t] Reply   [p] Peek   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
 		KindMerged:      "[Enter] Open   [n] Report bug   [c] Mark seen   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
-		KindRunning:     "[Enter] Open   [p] Peek   [o] Browser   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
+		KindRunning:     "[Enter] Open   [d] Stop   [p] Peek   [o] Browser   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
 	}
 	for kind, expected := range want {
-		m := Model{sections: []Section{{Kind: kind, Items: []Item{{Number: 1, Kind: kind}}}}, width: 120, expanded: true}
+		m := Model{sections: []Section{{Kind: kind, Items: []Item{{Number: 1, Kind: kind}}}}, width: 140, expanded: true}
 		m.cursor = 1
 		if got := m.footer(); got != expected {
 			t.Errorf("footer(%v) = %q, want %q", kind, got, expected)
@@ -671,13 +687,13 @@ func TestFirstLaunchHelpIsDismissedAndPersisted(t *testing.T) {
 func TestView_ListsSectionsInOrderWithCounts(t *testing.T) {
 	_, _, m := newFixture(t)
 	v := m.View()
-	for _, want := range []string{"kuwa72/lead-cli", "Needs review (2)", "Blocked (1)", "Merged (0)", "Running (0)", "#7", "#8", "#9", "claude", "[a] Approve"} {
+	for _, want := range []string{"kuwa72/lead-cli", "Blocked (1)", "Needs review (2)", "Running (0)", "Merged (0)", "#9", "#7", "#8", "claude", "[a] Override"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("view missing %q:\n%s", want, v)
 		}
 	}
-	if i, j := strings.Index(v, "#7"), strings.Index(v, "#9"); i > j {
-		t.Errorf("needs-review must render above blocked:\n%s", v)
+	if i, j := strings.Index(v, "#9"), strings.Index(v, "#7"); i > j {
+		t.Errorf("blocked must render above needs-review:\n%s", v)
 	}
 }
 
@@ -717,6 +733,7 @@ func TestParseKey(t *testing.T) {
 
 func TestRunHeadless_FeedsKeysWithoutTerminal(t *testing.T) {
 	gh, _, m := newFixture(t)
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	var out strings.Builder
 	if err := RunHeadless(m, []string{"a", "q"}, &out); err != nil {
 		t.Fatalf("RunHeadless: %v", err)
@@ -795,7 +812,7 @@ func newMergedFixture(t *testing.T) (*testutil.FakeGhClient, *fakeShell, *SeenSt
 func TestKeyC_ConfirmsMergedAndRefreshes(t *testing.T) {
 	_, _, seen, m := newMergedFixture(t)
 	m.expanded = true
-	m.cursor = 5 // merged #42 (Ready header sits between Blocked and Merged)
+	m.cursor = m.rowIndex(KindMerged, 42)
 	m = press(t, m, "c")
 
 	st, err := seen.Load()
@@ -826,7 +843,7 @@ func TestKeyC_OnNonMergedDoesNothing(t *testing.T) {
 func TestKeyN_OnMergedConfirmsAndFollowsUp(t *testing.T) {
 	_, _, seen, m := newMergedFixture(t)
 	m.expanded = true
-	m.cursor = 5 // merged #42 (Ready header sits between Blocked and Merged)
+	m.cursor = m.rowIndex(KindMerged, 42)
 	var calls []sayCall
 	m.opts.Say = fakeSay(&calls)
 	m = press(t, m, "n", "text:still broken", "enter")
@@ -868,7 +885,7 @@ func TestReload_PreservesSectionCollapsed(t *testing.T) {
 		t.Error("reload should finish loading")
 	}
 	v := m.View()
-	if strings.Contains(v, "#7") {
+	if strings.Contains(v, "#9") {
 		t.Errorf("collapsed section should still be hidden after reload, got:\n%s", v)
 	}
 }
@@ -942,16 +959,16 @@ func TestNew_LogsStartupNotice(t *testing.T) {
 
 func TestHeader_EnterTogglesSection(t *testing.T) {
 	_, _, m := newFixture(t)
-	m.cursor = 0 // Needs review header
+	m.cursor = 0 // Blocked header
 	m = press(t, m, "enter")
 	if !m.sections[0].Collapsed {
 		t.Fatalf("enter on header did not collapse section")
 	}
 	v := m.View()
-	if strings.Contains(v, "#7") || strings.Contains(v, "#8") {
+	if strings.Contains(v, "#9") {
 		t.Errorf("collapsed section should not show its issues, got:\n%s", v)
 	}
-	if !strings.Contains(v, "▸ Needs review (2)") {
+	if !strings.Contains(v, "▸ Blocked (1)") {
 		t.Errorf("collapsed header should show closed marker, got:\n%s", v)
 	}
 }
@@ -985,15 +1002,15 @@ func TestHeader_LAndRightToggle(t *testing.T) {
 
 func TestHeader_JKMoveThroughHeaders(t *testing.T) {
 	_, _, m := newFixture(t)
-	m = press(t, m, "k") // from #7 to review header
+	m = press(t, m, "k") // from #9 to blocked header
 	row, ok := m.current()
-	if !ok || !row.IsHeader() || row.Section.Kind != KindNeedsReview {
-		t.Fatalf("k should move cursor to review header, got %+v", row)
+	if !ok || !row.IsHeader() || row.Section.Kind != KindBlocked {
+		t.Fatalf("k should move cursor to blocked header, got %+v", row)
 	}
-	m = press(t, m, "j") // back to #7
+	m = press(t, m, "j") // back to #9
 	row, ok = m.current()
-	if !ok || row.IsHeader() || row.Item.Number != 7 {
-		t.Fatalf("j should move back to issue #7, got %+v", row)
+	if !ok || row.IsHeader() || row.Item.Number != 9 {
+		t.Fatalf("j should move back to issue #9, got %+v", row)
 	}
 }
 
@@ -1014,6 +1031,7 @@ func TestCursorMove_UpdatesDetailPreview(t *testing.T) {
 	m.width = 120
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "second body", State: "OPEN"}
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	m = press(t, m, "j") // #7 -> #8
 	v := m.View()
 	if !strings.Contains(v, "spec: second") {
@@ -1028,7 +1046,8 @@ func TestCursorMove_UpdatesDetailPreview(t *testing.T) {
 	if !strings.Contains(v, "second body") {
 		t.Errorf("preview should show #8 body, got:\n%s", v)
 	}
-	m = press(t, m, "j", "j") // #8 -> header -> #9
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
+	m = press(t, m, "k", "k") // #7 -> Needs review header -> #9 (blocked)
 	v = m.View()
 	if !strings.Contains(v, "blocked body") {
 		t.Errorf("preview should show #9 body after moving, got:\n%s", v)
@@ -1043,6 +1062,7 @@ func TestEnter_OpensFullscreenDetailFromSplit(t *testing.T) {
 	m.width = 120
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "second body", State: "OPEN"}
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	m = press(t, m, "j") // load #8 preview
 	v := m.View()
 	if !strings.Contains(v, "spec: second") {
@@ -1063,7 +1083,8 @@ func TestDetail_PgUpPgDnAndArrowsScroll(t *testing.T) {
 	m.height = 30
 	gh.Issues[7] = ports.Issue{Number: 7, Title: "spec: add warning", Body: strings.Repeat("line\n", 50), State: "OPEN"}
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "body", State: "OPEN"}
-	m = press(t, m, "j", "enter")
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
+	m = press(t, m, "enter")
 	if m.mode != modeDetail {
 		t.Fatalf("enter did not switch to detail: mode=%v", m.mode)
 	}
@@ -1635,11 +1656,16 @@ func TestInbox_AgentAndModeToggle(t *testing.T) {
 		t.Errorf("initial mode = %q, want 'batch'", m.AgentMode())
 	}
 
-	// Press 'm' to toggle mode (batch -> dangerous)
+	// Press 'm' to toggle mode (batch -> dangerous requires Tier 2 confirmation)
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
 	m = next.(Model)
+	if m.mode != modeConfirm {
+		t.Fatalf("expected modeConfirm when transitioning to dangerous, got %v", m.mode)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = next.(Model)
 	if m.AgentMode() != "dangerous" {
-		t.Errorf("mode after 1st 'm' = %q, want 'dangerous'", m.AgentMode())
+		t.Errorf("mode after 1st 'm'+'y' = %q, want 'dangerous'", m.AgentMode())
 	}
 	if savedMode != "dangerous" {
 		t.Errorf("savedMode = %q, want 'dangerous'", savedMode)
@@ -1783,10 +1809,14 @@ func TestStopKey_StopsRunningAgent(t *testing.T) {
 	})
 	m.sections = []Section{{Kind: KindRunning, Items: []Item{{Number: 7, Title: "work", Kind: KindRunning}}}}
 	m.cursor = 1
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
-	_ = next
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = next.(Model)
+	if m.mode != modeConfirm {
+		t.Fatalf("expected modeConfirm before stopping running agent, got %v", m.mode)
+	}
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	if cmd == nil {
-		t.Fatal("pressing d on a running agent returned no command")
+		t.Fatal("confirming d on a running agent returned no command")
 	}
 	msg := cmd()
 	done, ok := msg.(doneMsg)
@@ -2065,6 +2095,7 @@ func TestKeyA_FreezesScenarioFromBody(t *testing.T) {
 		Body:   "## 受入条件\n- [ ] `go test ./...`\n\n## スコープ外\n- none\n\n## シナリオ\n1. `go test ./...` passes\n",
 		State:  "OPEN",
 	}
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	m = press(t, m, "a")
 	scenPath := filepath.Join(filepath.Dir(m.opts.Store.Path), "scenarios", "kuwa72_lead-cli", "7.md")
 	b, err := os.ReadFile(scenPath)
@@ -2097,7 +2128,8 @@ func TestKeyA_OnBlockedRunsOverrideBlocked(t *testing.T) {
 		gotOverride = overrideGuardrail
 		return fmt.Sprintf("Merged #%d (guardrail overridden)", number), nil
 	}
-	m = press(t, m, "j", "j", "j", "a") // cursor on blocked #9 (PR #11)
+	m.cursor = m.rowIndex(KindBlocked, 9)
+	m = press(t, m, "a", "y") // confirm Tier 3 guardrail override on blocked #9 (PR #11)
 	if calledIssue != 9 || calledPR != 11 || !gotOverride {
 		t.Errorf("OverrideBlocked called with (%d, %d, %v), want (9, 11, true)", calledIssue, calledPR, gotOverride)
 	}
@@ -2125,7 +2157,8 @@ func TestKeyA_OnBlockedNonGuardrailSetsOverrideGuardrailFalse(t *testing.T) {
 		gotOverride = overrideGuardrail
 		return fmt.Sprintf("Merged #%d", number), nil
 	}
-	m = press(t, m, "j", "j", "j", "a") // cursor on blocked #9 (PR #11)
+	m.cursor = m.rowIndex(KindBlocked, 9)
+	m = press(t, m, "a", "y") // confirm override on blocked #9 (PR #11)
 	if calledIssue != 9 || calledPR != 11 || gotOverride {
 		t.Errorf("OverrideBlocked called with (%d, %d, %v), want (9, 11, false)", calledIssue, calledPR, gotOverride)
 	}
@@ -2141,7 +2174,8 @@ func TestKeyA_OnBlockedWithGuardrailLabelSetsOverrideGuardrailTrue(t *testing.T)
 		gotOverride = overrideGuardrail
 		return fmt.Sprintf("Merged #%d (guardrail overridden)", number), nil
 	}
-	m = press(t, m, "j", "j", "j", "a")
+	m.cursor = m.rowIndex(KindBlocked, 9)
+	m = press(t, m, "a", "y")
 	if !gotOverride {
 		t.Errorf("OverrideBlocked overrideGuardrail = false for guardrail label, want true")
 	}
@@ -2166,6 +2200,7 @@ func TestKeyT_OnNeedsReviewCallsRedraft(t *testing.T) {
 		redraftedText = instruction
 		return fmt.Sprintf("Redrafted #%d (ready)", number), nil
 	}
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	m = press(t, m, "t", "text:use SQLite instead", "enter") // on needs-review #7
 	if want := []testutil.IssueComment{{Number: 7, Body: "use SQLite instead"}}; !reflect.DeepEqual(gh.Comments, want) {
 		t.Errorf("Comments = %+v, want %+v", gh.Comments, want)
@@ -2182,7 +2217,8 @@ func TestKeyT_OnNeedsReviewCallsRedraft(t *testing.T) {
 // and resets workflow Attempts to 0 so the dispatcher immediately retries it.
 func TestKeyT_OnBlockedUnblocksAndResetsAttempts(t *testing.T) {
 	gh, _, m := newFixture(t)
-	m = press(t, m, "j", "j", "j", "t", "text:retry with -race", "enter") // on blocked #9
+	m.cursor = m.rowIndex(KindBlocked, 9)
+	m = press(t, m, "t", "text:retry with -race", "enter") // on blocked #9
 	if want := []testutil.LabelCall{{Number: 9, Label: LabelBlocked}}; !reflect.DeepEqual(gh.RemovedLabels, want) {
 		t.Errorf("RemovedLabels = %+v, want %+v", gh.RemovedLabels, want)
 	}
@@ -2216,6 +2252,7 @@ func TestKeyA_WakesDispatcher(t *testing.T) {
 	_, _, m := newFixture(t)
 	woke := 0
 	m.opts.Wake = func() { woke++ }
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	m = press(t, m, "a")
 	if woke == 0 {
 		t.Errorf("expected Wake() to be called after approving #7, got %d calls", woke)

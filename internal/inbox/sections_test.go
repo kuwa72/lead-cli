@@ -70,8 +70,8 @@ func TestBuild_CapsMergedSection(t *testing.T) {
 		merged = append(merged, ports.MergedIssue{Number: i, Title: "merged", MergedAt: now.Add(-time.Duration(i) * time.Minute)})
 	}
 	got := Build(nil, nil, merged, &SeenState{LastSeenAt: now.Add(-100 * time.Hour)}, nil)
-	if len(got[3].Items) != MaxMergedItems {
-		t.Errorf("merged capped = %d, want %d", len(got[3].Items), MaxMergedItems)
+	if len(got[4].Items) != MaxMergedItems {
+		t.Errorf("merged capped = %d, want %d", len(got[4].Items), MaxMergedItems)
 	}
 }
 
@@ -83,7 +83,7 @@ func TestBuild_FiltersWorkflowsByRepo(t *testing.T) {
 	}
 	// With repo filter "kuwa72/lead-cli", zenn.git must be excluded, local/empty repo is kept.
 	got := Build(nil, nil, nil, nil, wfs, BuildOptions{Repo: "kuwa72/lead-cli"})
-	runningItems := got[4].Items
+	runningItems := got[2].Items
 	if len(runningItems) != 2 {
 		t.Fatalf("running count = %d, want 2 (zenn.git excluded)", len(runningItems))
 	}
@@ -99,7 +99,7 @@ func TestBuild_FiltersClosedIssueWorkflows(t *testing.T) {
 	}
 	openSet := map[int]bool{89: true} // 36 is closed on GitHub
 	got := Build(nil, nil, nil, nil, wfs, BuildOptions{OpenNumbers: openSet})
-	runningItems := got[4].Items
+	runningItems := got[2].Items
 	if len(runningItems) != 1 {
 		t.Fatalf("running count = %d, want 1 (issue 36 excluded because closed)", len(runningItems))
 	}
@@ -153,9 +153,9 @@ func TestBuild_ReadySectionDispatchOrderAndDeferred(t *testing.T) {
 	if len(sections) != 6 {
 		t.Fatalf("expected 6 sections, got %d", len(sections))
 	}
-	sec := sections[2]
+	sec := sections[3]
 	if sec.Kind != KindReady {
-		t.Fatalf("sections[2].Kind = %v, want KindReady", sec.Kind)
+		t.Fatalf("sections[3].Kind = %v, want KindReady", sec.Kind)
 	}
 	var order []int
 	for _, it := range sec.Items {
@@ -181,7 +181,7 @@ func TestBuild_ReadyClosedBlockerNotDeferred(t *testing.T) {
 		{Number: 8, Title: "unblocked", BlockedBy: []ports.IssueDependency{{Number: 35, State: "CLOSED"}}},
 	}
 	sections := Build(nil, nil, nil, nil, nil, BuildOptions{Ready: ready})
-	sec := sections[2]
+	sec := sections[3]
 	if len(sec.Items) != 1 || sec.Items[0].DeferredBy != 0 {
 		t.Errorf("closed blocker must not defer: %+v", sec.Items)
 	}

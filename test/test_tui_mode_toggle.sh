@@ -72,8 +72,8 @@ case "$out" in
   *) fail "initial screen missing '[g] Agent: agy': $out" ;;
 esac
 
-# 2. Press 'm' to toggle mode to dangerous, then quit
-out="$(LEAD_TEST_INBOX_WIDTH=120 LEAD_TEST_INBOX_KEYS=m,q "$tmp/lead" 2>&1)" || fail "toggle m failed: $out"
+# 2. Press 'm' then 'y' (Tier 2 confirm) to toggle mode to dangerous, then quit
+out="$(LEAD_TEST_INBOX_WIDTH=120 LEAD_TEST_INBOX_KEYS=m,y,q "$tmp/lead" 2>&1)" || fail "toggle m failed: $out"
 case "$out" in
   *"[m] Mode: dangerous"*) ;;
   *) fail "screen after 'm' missing '[m] Mode: dangerous': $out" ;;

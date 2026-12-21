@@ -176,6 +176,7 @@ func TestPhase1_ViewDetailPreservesDiffLineColors(t *testing.T) {
 	_, _, m := newFixture(t)
 	m.width = 100
 	m.height = 24
+	m.cursor = m.rowIndex(KindNeedsReview, 7)
 	m.mode = modeDetail
 	m.theme = NewTheme(ModeDark, termenv.TrueColor, nil)
 	m.detail = ports.Issue{
@@ -242,7 +243,7 @@ func TestPhase1_DarkThemeNoBackgroundLeak(t *testing.T) {
 	m.height = 24
 	m.theme = NewTheme(ModeDark, termenv.TrueColor, nil)
 	m.detail = ports.Issue{Number: 7, Title: "short", Body: "body", State: "OPEN"}
-	m.cursor = 1 // select #7
+	m.cursor = m.rowIndex(KindNeedsReview, 7) // select #7
 
 	v := m.View()
 	lines := strings.Split(strings.TrimSuffix(v, "\n"), "\n")

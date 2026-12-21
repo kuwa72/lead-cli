@@ -347,13 +347,34 @@ func (m Model) columnHeaderLine(c listColumns, leftW int) string {
 	return m.theme.Render(plain, TokenFgSecondary, TokenBgCanvas, true, false, false)
 }
 
-// renderRow renders one visible row (header or item) into leftW cells.
+// compactEmptySections reports whether empty sections are compressed into one
+// bottom summary row to save vertical space on 80x24 or shorter terminals.
+func (m Model) compactEmptySections() bool {
+	return m.height > 0 && m.height <= minHeight
+}
+
+// renderRow renders one visible row (header, empty summary, or item) into leftW cells.
 func (m Model) renderRow(r Row, c listColumns, leftW int, selected bool, now time.Time) string {
 	var b strings.Builder
 	if selected {
 		b.WriteString("> ")
 	} else {
 		b.WriteString("  ")
+	}
+	if r.IsEmptySummary() {
+		parts := make([]string, 0, len(r.EmptyKinds))
+		for _, k := range r.EmptyKinds {
+			parts = append(parts, fmt.Sprintf("%s(0)", k.Title()))
+		}
+		line := truncTail("Empty: "+strings.Join(parts, " "), max(0, leftW-2))
+		plain := padRight(b.String()+line, leftW)
+		if m.theme == nil {
+			return plain
+		}
+		if selected {
+			return m.theme.AccentOnSelection(plain[:2], true) + m.theme.Selected(plain[2:])
+		}
+		return m.theme.Render(plain, TokenFgSecondary, TokenBgCanvas, false, false, false)
 	}
 	if r.IsHeader() {
 		s := r.Section
@@ -489,6 +510,9 @@ func (m Model) renderRow(r Row, c listColumns, leftW int, selected bool, now tim
 // headerRowIndex returns the index of the section-header row for the row at
 // idx, or -1 when idx itself is a header.
 func (m Model) headerRowIndex(rows []Row, idx int) int {
+	if idx < 0 || idx >= len(rows) || rows[idx].Section == nil {
+		return -1
+	}
 	for i := idx; i >= 0; i-- {
 		if rows[i].IsHeader() {
 			if rows[i].Section == rows[idx].Section {
@@ -515,7 +539,7 @@ func (m Model) bodyLines(rows []Row, top, bodyH, leftW int, c listColumns) []str
 	}
 	var lines []string
 	// Sticky section header: top row is an item whose header scrolled off.
-	if top < len(rows) && !rows[top].IsHeader() {
+	if top < len(rows) && rows[top].Item != nil {
 		if hi := m.headerRowIndex(rows, top); hi >= 0 && hi < top {
 			lines = append(lines, m.renderRow(rows[hi], c, leftW, false, m.now()))
 		}
@@ -563,12 +587,11 @@ func (m Model) previewWrappedBody(w, bodyH int) ([]string, bool) {
 		return nil, false
 	}
 	row, ok := m.current()
-	if !ok || row.IsHeader() || m.detail.Number == 0 {
+	if !ok || row.Item == nil || m.detail.Number == 0 {
 		return nil, false
 	}
 
-	isLiveLog := (m.inspectorTab == inspectorTabLog && (m.detailAgentLog != "" || row.Item.LogPath != "" || row.Item.Kind == KindRunning)) ||
-		(m.inspectorTab == inspectorTabOverview && row.Item.Kind == KindRunning)
+	isLiveLog := m.inspectorTab == inspectorTabLog && (m.detailAgentLog != "" || row.Item.LogPath != "" || row.Item.Kind == KindRunning)
 
 	if isLiveLog && m.previewOffset == 0 && m.detailAgentLog != "" {
 		return m.liveLogWrappedBody(row.Item, w, bodyH)
@@ -588,13 +611,6 @@ func (m Model) previewWrappedBody(w, bodyH int) ([]string, bool) {
 // bodyH even when earlier log lines wrap across multiple rows.
 func (m Model) liveLogWrappedBody(it *Item, w, bodyH int) ([]string, bool) {
 	var headerVisual []string
-	if m.inspectorTab == inspectorTabOverview {
-		if ev := m.evidenceSummaryLines(it); len(ev) > 0 {
-			for _, l := range ev {
-				headerVisual = append(headerVisual, wrapCells(Sanitize(l), w)...)
-			}
-		}
-	}
 	headerVisual = append(headerVisual, wrapCells("Agent Live Output", w)...)
 	if meta := runningMetaLine(it, m.detailPrNum, m.detailPrErr, m.now()); meta != "" {
 		headerVisual = append(headerVisual, wrapCells(meta, w)...)
@@ -641,7 +657,7 @@ func (m Model) maxPreviewOffset() int {
 		return 0
 	}
 	row, ok := m.current()
-	if !ok || row.IsHeader() || m.detail.Number == 0 {
+	if !ok || row.Item == nil || m.detail.Number == 0 {
 		return 0
 	}
 	_, rightW := m.splitWidths(m.screenWidth())
@@ -675,7 +691,7 @@ func (m Model) previewOverflows() bool {
 		return false
 	}
 	row, ok := m.current()
-	if !ok || row.IsHeader() || m.detail.Number == 0 {
+	if !ok || row.Item == nil || m.detail.Number == 0 {
 		return false
 	}
 	_, rightW := m.splitWidths(m.screenWidth())
@@ -696,7 +712,7 @@ func (m Model) previewOverflows() bool {
 // previewHeader is the column-header cell above the right preview pane.
 func (m Model) previewHeader() string {
 	row, ok := m.current()
-	if !ok || row.IsHeader() || m.detail.Number == 0 {
+	if !ok || row.Item == nil || m.detail.Number == 0 {
 		if !m.hasAnyItems() {
 			return "Inbox Status"
 		}
@@ -727,7 +743,7 @@ func (m Model) fitPreviewHeader(w int) string {
 		return ""
 	}
 	row, ok := m.current()
-	if !ok || row.IsHeader() || m.detail.Number == 0 {
+	if !ok || row.Item == nil || m.detail.Number == 0 {
 		return fitLeft(m.previewHeader(), w)
 	}
 	full := m.previewHeader()
@@ -770,7 +786,7 @@ func (m Model) previewLines(w, h int) []string {
 		return []string{truncTail(fmt.Sprintf("Unable to load #%d. [R] Retry", m.detail.Number), w)}
 	}
 	row, ok := m.current()
-	if !ok || row.IsHeader() || m.detail.Number == 0 {
+	if !ok || row.Item == nil || m.detail.Number == 0 {
 		if !m.hasAnyItems() {
 			var raw []string
 			raw = append(raw, "No inbox items")
