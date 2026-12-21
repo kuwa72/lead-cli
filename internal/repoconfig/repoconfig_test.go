@@ -263,3 +263,34 @@ func TestEffectiveParallel(t *testing.T) {
 		}
 	}
 }
+
+func TestEffectiveAutoStartLowRisk(t *testing.T) {
+	tr, fa := true, false
+	cases := []struct {
+		name   string
+		global bool
+		repo   *bool
+		want   bool
+	}{
+		{"global false, repo nil", false, nil, false},
+		{"global false, repo true cannot escalate", false, &tr, false},
+		{"global false, repo false", false, &fa, false},
+		{"global true, repo nil", true, nil, true},
+		{"global true, repo true", true, &tr, true},
+		{"global true, repo false opts out", true, &fa, false},
+	}
+	for _, tc := range cases {
+		if got := EffectiveAutoStartLowRisk(tc.global, tc.repo); got != tc.want {
+			t.Errorf("%s: EffectiveAutoStartLowRisk = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	_, clone := initOriginAndClone(t, map[string]string{".lead.json": `{"auto_start_low_risk":false}`})
+	cfg, ok, err := LoadFromBase(clone, "main")
+	if err != nil || !ok {
+		t.Fatalf("LoadFromBase: ok=%v err=%v", ok, err)
+	}
+	if cfg.AutoStartLowRisk == nil || *cfg.AutoStartLowRisk {
+		t.Errorf("AutoStartLowRisk = %v, want *false", cfg.AutoStartLowRisk)
+	}
+}

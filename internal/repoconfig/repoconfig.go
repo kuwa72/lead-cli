@@ -23,14 +23,15 @@ const fileName = ".lead.json"
 
 // Config holds repository-level lead settings from .lead.json.
 type Config struct {
-	VerifyCmd       string            `json:"verify_cmd,omitempty"`
-	Parallel        int               `json:"parallel,omitempty"`
-	ProtectedPaths  []string          `json:"protected_paths,omitempty"`
-	HighRiskPaths   []string          `json:"high_risk_paths,omitempty"`
-	MaxDiffFiles    int               `json:"max_diff_files,omitempty"`
-	MaxDiffLines    int               `json:"max_diff_lines,omitempty"`
-	ScenarioTimeout string            `json:"scenario_timeout,omitempty"`
-	Agents          map[string]string `json:"agents,omitempty"`
+	VerifyCmd        string            `json:"verify_cmd,omitempty"`
+	Parallel         int               `json:"parallel,omitempty"`
+	ProtectedPaths   []string          `json:"protected_paths,omitempty"`
+	HighRiskPaths    []string          `json:"high_risk_paths,omitempty"`
+	MaxDiffFiles     int               `json:"max_diff_files,omitempty"`
+	MaxDiffLines     int               `json:"max_diff_lines,omitempty"`
+	ScenarioTimeout  string            `json:"scenario_timeout,omitempty"`
+	AutoStartLowRisk *bool             `json:"auto_start_low_risk,omitempty"`
+	Agents           map[string]string `json:"agents,omitempty"`
 }
 
 // ScenarioTimeoutDuration parses scenario_timeout as a positive Go duration.
@@ -101,6 +102,15 @@ func EffectiveParallel(globalParallel, repoParallel int) int {
 		return globalParallel
 	}
 	return repoParallel
+}
+
+// EffectiveAutoStartLowRisk enforces a one-way trust boundary: a repository
+// cannot escalate a global false setting to true, though it may opt out.
+func EffectiveAutoStartLowRisk(global bool, repo *bool) bool {
+	if !global {
+		return false
+	}
+	return repo == nil || *repo
 }
 
 // LoadFromBase reads .lead.json from the repository's base branch git object.

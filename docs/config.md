@@ -35,6 +35,7 @@
 | `agent_mode` | string | `batch` | inbox / `lead dispatch` のエージェント実行モード。`interactive` / `batch` / `dangerous`。`lead run` は `--agent-mode`（既定 `interactive`）を使う |
 | `issue_creation` | string | `direct` | `s` キーの起票方法。`direct`（そのまま起票）/ `ai`（仕様エージェント経由） |
 | `notify_disabled` | bool | `false` | `true` でデスクトップ通知を止める |
+| `auto_start_low_risk` | bool | `false` | `true` で `lead say` のドラフトに対しリスク自動評価を有効化する（`risk:a` → `ready` + シナリオ凍結、`risk:b` → `needs-review` + 理由コメント）。リポジトリ設定では `false` からの昇格不可 |
 | `stall_timeout` | duration string | `30m` | ヘッドレスエージェントのログがこの時間止まったらプロセスグループごと kill する（実行中ライブ Watchdog 含む）。`0` 以下で無効 |
 | `max_runtime` | duration string | `3h`（dispatch / inbox）、無制限（`lead say`） | ヘッドレス実行の壁時計上限。`0` 以下で無効 |
 
@@ -84,6 +85,7 @@
 | `max_diff_files` | int | `30` | 自動マージを許可する変更ファイル数上限 |
 | `max_diff_lines` | int | `2000` | 自動マージを許可する変更行数（追加+削除）上限 |
 | `scenario_timeout` | duration string | `10m` | 生成シナリオテスト 1 回の実行上限時間（正の Go duration） |
+| `auto_start_low_risk` | bool | グローバル設定 | 低リスク自動着手のオプトアウト用（単方向信頼境界: グローバル `false` を `true` に昇格させない） |
 | `agents` | map[string]string | なし | 役割別エージェント（`spec` / `impl` / `review`）。既知エージェントのみ許可 |
 
 ## エージェント選択の優先順位

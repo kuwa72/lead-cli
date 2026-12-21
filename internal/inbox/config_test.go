@@ -144,3 +144,24 @@ func TestConfig_DurationDefaultsAndErrors(t *testing.T) {
 		t.Errorf("negative stall_timeout = %s, %v", stall, err)
 	}
 }
+
+func TestLoadConfig_AutoStartLowRiskDefaultsFalse(t *testing.T) {
+	cfg, err := LoadConfig(filepath.Join(t.TempDir(), "missing.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoStartLowRisk {
+		t.Errorf("default AutoStartLowRisk = true, want false")
+	}
+	p := filepath.Join(t.TempDir(), "inbox-config.json")
+	if err := os.WriteFile(p, []byte(`{"agent":"claude","auto_start_low_risk":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AutoStartLowRisk {
+		t.Errorf("AutoStartLowRisk = false, want true")
+	}
+}

@@ -32,6 +32,7 @@ import (
 	"github.com/kuwa72/lead-cli/internal/notify"
 	"github.com/kuwa72/lead-cli/internal/ports"
 	"github.com/kuwa72/lead-cli/internal/prompter"
+	"github.com/kuwa72/lead-cli/internal/risk"
 	"github.com/kuwa72/lead-cli/internal/scenario"
 	"github.com/kuwa72/lead-cli/internal/state"
 	"github.com/kuwa72/lead-cli/internal/watchdog"
@@ -80,7 +81,13 @@ type Options struct {
 	// when all drafts pass issuecheck.Check, falling back to needs-review
 	// without error when any draft is incomplete (issue #307).
 	AutoReady bool
-	// StateDir and RepoSlug locate the scenario store for Settled / AutoReady.
+	// AutoTriage runs deterministic fail-closed risk assessment per draft:
+	// risk:a drafts become ready with frozen scenarios; risk:b drafts stay
+	// needs-review with an explanatory comment (issue #359).
+	AutoTriage     bool
+	ProtectedPaths []string // extra repo-level protected paths for AutoTriage
+	HighRiskPaths  []string // extra repo-level high-risk paths for AutoTriage
+	// StateDir and RepoSlug locate the scenario store for Settled / AutoReady / AutoTriage.
 	StateDir string
 	RepoSlug string
 	// ProgressInterval is the cadence of the running status line while the
@@ -116,6 +123,9 @@ func (o Options) withDefaults() (Options, error) {
 	if o.Settled && o.Redraft > 0 {
 		return o, errors.New("say: --settled and --redraft are mutually exclusive")
 	}
+	if o.Settled && o.AutoTriage {
+		return o, errors.New("say: --settled and --auto-triage are mutually exclusive")
+	}
 	if strings.TrimSpace(o.Rules) == "" {
 		o.Rules = loadRules(o.WorkDir)
 	}
@@ -135,11 +145,12 @@ func loadRules(dir string) string {
 
 // Result is what one Say produced.
 type Result struct {
-	Drafts    []Draft          // parsed and linted drafts (create mode), or the single redraft
-	Created   []ports.IssueRef // created issues (empty in dry-run / redraft)
-	Redrafted int              // issue edited in redraft mode
-	Settled   bool             // true when drafts/redraft were filed as ready with frozen scenarios
-	LogPath   string           // agent output log
+	Drafts      []Draft           // parsed and linted drafts (create mode), or the single redraft
+	Created     []ports.IssueRef  // created issues (empty in dry-run / redraft)
+	Redrafted   int               // issue edited in redraft mode
+	Settled     bool              // true when all drafts/redraft were filed as ready with frozen scenarios
+	Assessments []risk.Assessment // per-draft assessments when AutoTriage is enabled
+	LogPath     string            // agent output log
 }
 
 // Runner wires the ports together.
@@ -201,6 +212,9 @@ func (r *Runner) create(ctx context.Context, opts Options, oneLiner string) (Res
 		}
 	}
 	res.Drafts = drafts
+	if opts.AutoTriage {
+		return r.createWithAutoTriage(ctx, opts, drafts, res)
+	}
 	settled := opts.Settled
 	if !settled && opts.AutoReady {
 		allReady := len(drafts) > 0
@@ -259,6 +273,131 @@ func (r *Runner) create(ctx context.Context, opts Options, oneLiner string) (Res
 		}
 	}
 	return res, nil
+}
+
+func (r *Runner) createWithAutoTriage(ctx context.Context, opts Options, drafts []Draft, res Result) (Result, error) {
+	assessments := make([]risk.Assessment, len(drafts))
+	for i, d := range drafts {
+		assessments[i] = risk.Assess(risk.Input{
+			Title:          d.Title,
+			Body:           d.Body,
+			ProtectedPaths: opts.ProtectedPaths,
+			HighRiskPaths:  opts.HighRiskPaths,
+		})
+	}
+	applyBlockedByCascade(drafts, assessments)
+	res.Assessments = assessments
+
+	labelsFor := func(a risk.Assessment) []string {
+		if a.AutoStart {
+			return []string{risk.RiskLow, settledLabel}
+		}
+		return []string{risk.RiskHigh, opts.Label}
+	}
+
+	if opts.DryRun {
+		allAuto := len(assessments) > 0
+		for i, d := range drafts {
+			a := assessments[i]
+			labels := labelsFor(a)
+			verdict := "risk:a -> auto-start (ready)"
+			if !a.AutoStart {
+				allAuto = false
+				verdict = "risk:b -> needs-review"
+				if len(a.Reasons) > 0 {
+					verdict += " (" + strings.Join(a.Reasons, "; ") + ")"
+				}
+			}
+			r.printf("[dry-run] would create issue %d/%d\n  title: %s\n  labels: %s\n  triage: %s\n---\n%s\n---\n",
+				i+1, len(drafts), d.Title, strings.Join(labels, ","), verdict, strings.TrimRight(d.Body, "\n"))
+		}
+		res.Settled = allAuto
+		return res, nil
+	}
+
+	allAuto := len(assessments) > 0
+	for i, d := range drafts {
+		a := assessments[i]
+		labels := labelsFor(a)
+		ref, err := r.Gh.IssueCreate(ctx, d.Title, d.Body, labels)
+		if err != nil {
+			return res, fmt.Errorf("say: create %q: %w", d.Title, err)
+		}
+		res.Created = append(res.Created, ref)
+		r.printf("created #%d %s  %s\n", ref.Number, ref.URL, d.Title)
+		if a.AutoStart {
+			if _, err := scenario.EnsureFromIssue(opts.StateDir, opts.RepoSlug, ref.Number, d.Body); err != nil {
+				// Never leave an issue ready without its frozen acceptance test.
+				_ = r.Gh.IssueRemoveLabel(ctx, ref.Number, settledLabel)
+				_ = r.Gh.IssueRemoveLabel(ctx, ref.Number, risk.RiskLow)
+				_ = r.Gh.IssueAddLabel(ctx, ref.Number, risk.RiskHigh)
+				_ = r.Gh.IssueAddLabel(ctx, ref.Number, opts.Label)
+				allAuto = false
+				return res, fmt.Errorf("say: #%d created but the scenario was not frozen: %w", ref.Number, err)
+			}
+		} else {
+			allAuto = false
+			if err := r.Gh.IssueComment(ctx, ref.Number, risk.FormatComment(a)); err != nil {
+				return res, fmt.Errorf("say: #%d risk comment: %w", ref.Number, err)
+			}
+		}
+	}
+	res.Settled = allAuto
+	if len(res.Created) > 1 {
+		for i, d := range drafts {
+			body := d.Body + siblingFooter(res.Created, i)
+			if err := r.Gh.IssueEdit(ctx, res.Created[i].Number, d.Title, body); err != nil {
+				return res, fmt.Errorf("say: cross-reference #%d: %w", res.Created[i].Number, err)
+			}
+		}
+	}
+	return res, nil
+}
+
+// applyBlockedByCascade downgrades drafts that declare a blocked-by / depends-on
+// dependency on any sibling draft classified as risk:b (propagated transitively).
+func applyBlockedByCascade(drafts []Draft, assessments []risk.Assessment) {
+	if len(drafts) < 2 {
+		return
+	}
+	changed := true
+	for changed {
+		changed = false
+		for i, d := range drafts {
+			if !assessments[i].AutoStart {
+				continue
+			}
+			for _, line := range strings.Split(strings.ReplaceAll(d.Body, "\r\n", "\n"), "\n") {
+				lower := strings.ToLower(strings.TrimSpace(line))
+				if !strings.Contains(lower, "blocked-by") && !strings.Contains(lower, "blocked by") &&
+					!strings.Contains(lower, "depends on") && !strings.Contains(lower, "依存") {
+					continue
+				}
+				for j, other := range drafts {
+					if i == j || assessments[j].AutoStart {
+						continue
+					}
+					titleMatch := strings.TrimSpace(other.Title) != "" && strings.Contains(lower, strings.ToLower(strings.TrimSpace(other.Title)))
+					idxMatch := strings.Contains(lower, fmt.Sprintf("draft %d", j+1)) ||
+						strings.Contains(lower, fmt.Sprintf("draft-%d", j+1)) ||
+						containsRef(line, fmt.Sprintf("#%d", j+1))
+					if titleMatch || idxMatch {
+						assessments[i] = risk.Assessment{
+							Risk:         risk.RiskHigh,
+							AutoStart:    false,
+							Reasons:      []string{fmt.Sprintf("依存するドラフト「%s」が要レビュー (risk:b) のため自動着手を保留", other.Title)},
+							MatchedPaths: assessments[i].MatchedPaths,
+						}
+						changed = true
+						break
+					}
+				}
+				if changed {
+					break
+				}
+			}
+		}
+	}
 }
 
 // gatherEvidence reads the repository snapshot the prompt shows (issue #279).
@@ -344,6 +483,66 @@ func (r *Runner) redraft(ctx context.Context, opts Options, oneLiner string) (Re
 	}
 	res.Drafts = []Draft{d}
 	summary := ChangeSummary(oneLiner, iss, d)
+
+	if opts.AutoTriage {
+		a := risk.Assess(risk.Input{
+			Title:                   d.Title,
+			Body:                    d.Body,
+			Labels:                  iss.Labels,
+			ProtectedPaths:          opts.ProtectedPaths,
+			HighRiskPaths:           opts.HighRiskPaths,
+			IgnoreExistingRiskLabel: true,
+		})
+		res.Assessments = []risk.Assessment{a}
+		if opts.DryRun {
+			verdict := "risk:a -> auto-start (ready)"
+			if !a.AutoStart {
+				verdict = "risk:b -> needs-review"
+				if len(a.Reasons) > 0 {
+					verdict += " (" + strings.Join(a.Reasons, "; ") + ")"
+				}
+			}
+			r.printf("[dry-run] would edit #%d\n  title: %s\n  triage: %s\n---\n%s\n---\n[dry-run] would comment:\n%s\n", n, d.Title, verdict, strings.TrimRight(d.Body, "\n"), summary)
+			res.Settled = a.AutoStart
+			return res, nil
+		}
+		if err := r.Gh.IssueEdit(ctx, n, d.Title, d.Body); err != nil {
+			return res, fmt.Errorf("say: redraft #%d: edit: %w", n, err)
+		}
+		if a.AutoStart {
+			if _, err := scenario.EnsureFromIssue(opts.StateDir, opts.RepoSlug, n, d.Body); err != nil {
+				a = risk.Assessment{
+					Risk:      risk.RiskHigh,
+					AutoStart: false,
+					Reasons:   []string{"シナリオ凍結に失敗しました: " + err.Error()},
+				}
+				res.Assessments = []risk.Assessment{a}
+			} else {
+				_ = r.Gh.IssueAddLabel(ctx, n, risk.RiskLow)
+				_ = r.Gh.IssueAddLabel(ctx, n, settledLabel)
+				_ = r.Gh.IssueRemoveLabel(ctx, n, opts.Label)
+				_ = r.Gh.IssueRemoveLabel(ctx, n, risk.RiskHigh)
+				res.Settled = true
+			}
+		}
+		if !res.Settled {
+			if err := r.Gh.IssueAddLabel(ctx, n, risk.RiskHigh); err != nil {
+				return res, fmt.Errorf("say: redraft #%d: label %s: %w", n, risk.RiskHigh, err)
+			}
+			if err := r.Gh.IssueAddLabel(ctx, n, opts.Label); err != nil {
+				return res, fmt.Errorf("say: redraft #%d: label %s: %w", n, opts.Label, err)
+			}
+			_ = r.Gh.IssueRemoveLabel(ctx, n, settledLabel)
+			_ = r.Gh.IssueRemoveLabel(ctx, n, risk.RiskLow)
+			summary += "\n\n" + risk.FormatComment(a)
+		}
+		if err := r.Gh.IssueComment(ctx, n, summary); err != nil {
+			return res, fmt.Errorf("say: redraft #%d: comment: %w", n, err)
+		}
+		res.Redrafted = n
+		r.printf("redrafted #%d  %s\n", n, d.Title)
+		return res, nil
+	}
 
 	if opts.DryRun {
 		r.printf("[dry-run] would edit #%d\n  title: %s\n---\n%s\n---\n[dry-run] would comment:\n%s\n", n, d.Title, strings.TrimRight(d.Body, "\n"), summary)

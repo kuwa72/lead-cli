@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/kuwa72/lead-cli/internal/issuecheck"
 	"github.com/kuwa72/lead-cli/internal/ports"
+	"github.com/kuwa72/lead-cli/internal/scenario"
 	"github.com/kuwa72/lead-cli/internal/testutil"
 	"github.com/kuwa72/lead-cli/internal/watchdog"
 )
@@ -947,5 +949,174 @@ func TestSay_AutoReadyFallsBackToNeedsReviewOnIncompleteDraft(t *testing.T) {
 	if len(gh.Created) != 1 || !reflect.DeepEqual(gh.Created[0].Labels, []string{"needs-review"}) {
 		t.Errorf("Created = %+v, want labels [needs-review]", gh.Created)
 	}
+}
+
+func TestSay_AutoTriageMixedDrafts(t *testing.T) {
+	lowBody := "## Mode\nimplement\n\n## Goal\nadd helper\n\n## Scope\ninternal/util/x.go\n\n## 受入条件\n\n- [ ] `go test ./internal/util/...` passes\n\n## スコープ外\n\n- none\n\n## シナリオ\n\n1. `go test ./internal/util/...` exits 0\n\n## Open questions\nnone\n"
+	highBody := "## Mode\nimplement\n\n## Goal\ntweak auth\n\n## Scope\ninternal/auth/token.go\n\n## 受入条件\n\n- [ ] `go test ./internal/auth/...` passes\n\n## スコープ外\n\n- none\n\n## シナリオ\n\n1. `go test ./internal/auth/...` exits 0\n\n## Open questions\nnone\n"
+	payload := `[{"title":"feat(util): helper","body":` + strconv.Quote(lowBody) + `},{"title":"fix(auth): token","body":` + strconv.Quote(highBody) + `}]`
+	r, gh, _, _ := newRunner(t, payload)
+	stateDir := t.TempDir()
+	r.Opts.AutoTriage = true
+	r.Opts.StateDir = stateDir
+	r.Opts.RepoSlug = "acme/widgets"
+
+	res, err := r.Say(context.Background(), "helper and auth fix")
+	if err != nil {
+		t.Fatalf("Say AutoTriage error: %v", err)
+	}
+	if len(gh.Created) != 2 {
+		t.Fatalf("Created = %d, want 2", len(gh.Created))
+	}
+	if !reflect.DeepEqual(gh.Created[0].Labels, []string{"risk:a", "ready"}) {
+		t.Errorf("draft 0 labels = %v, want [risk:a ready]", gh.Created[0].Labels)
+	}
+	if !reflect.DeepEqual(gh.Created[1].Labels, []string{"risk:b", "needs-review"}) {
+		t.Errorf("draft 1 labels = %v, want [risk:b needs-review]", gh.Created[1].Labels)
+	}
+	if len(gh.Comments) != 1 || gh.Comments[0].Number != res.Created[1].Number || !strings.Contains(gh.Comments[0].Body, "internal/auth/token.go") {
+		t.Errorf("Comments = %+v, want risk comment on high-risk draft", gh.Comments)
+	}
+	if len(res.Assessments) != 2 || !res.Assessments[0].AutoStart || res.Assessments[1].AutoStart {
+		t.Errorf("Assessments = %+v", res.Assessments)
+	}
+	if res.Settled {
+		t.Errorf("res.Settled = true, want false when any draft needs review")
+	}
+	if _, err := os.Stat(scenario.Path(stateDir, "acme/widgets", res.Created[0].Number)); err != nil {
+		t.Errorf("low-risk scenario not frozen: %v", err)
+	}
+}
+
+func TestSay_AutoTriageDryRunPrintsVerdicts(t *testing.T) {
+	lowBody := "## Mode\nimplement\n\n## Goal\nadd helper\n\n## 受入条件\n\n- [ ] `go test ./...` passes\n\n## スコープ外\n\n- none\n\n## シナリオ\n\n1. `go test ./...` exits 0\n\n## Open questions\nnone\n"
+	highBody := "## Mode\ndocs\n\n## Goal\ndocs only\n\n## 受入条件\n\n- [ ] `echo ok`\n\n## スコープ外\n\n- none\n\n## シナリオ\n\n1. `echo ok`\n\n## Open questions\nnone\n"
+	payload := `[{"title":"feat(util): helper","body":` + strconv.Quote(lowBody) + `},{"title":"docs: readme","body":` + strconv.Quote(highBody) + `}]`
+	r, gh, _, out := newRunner(t, payload)
+	r.Opts.AutoTriage = true
+	r.Opts.DryRun = true
+
+	if _, err := r.Say(context.Background(), "mixed"); err != nil {
+		t.Fatalf("dry-run error: %v", err)
+	}
+	if len(gh.Created) != 0 || len(gh.Comments) != 0 {
+		t.Fatalf("dry-run mutated gh: created=%v comments=%v", gh.Created, gh.Comments)
+	}
+	got := out.String()
+	for _, want := range []string{"risk:a -> auto-start (ready)", "risk:b -> needs-review", "Mode"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dry-run output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestSay_AutoTriageBlockedByCascade(t *testing.T) {
+	highBody := "## Mode\nimplement\n\n## Goal\nupdate auth\n\n## Scope\ninternal/auth/a.go\n\n## 受入条件\n\n- [ ] `go test ./...`\n\n## スコープ外\n\n- none\n\n## シナリオ\n\n1. `go test ./...`\n\n## Open questions\nnone\n"
+	depBody := "## Mode\nimplement\n\n## Goal\nfollow-up\n\n## Scope\ninternal/util/b.go\n\n## 受入条件\n\n- [ ] `go test ./...`\n\n## スコープ外\n\n- none\n\n## シナリオ\n\n1. `go test ./...`\n\n## Open questions\nnone\n\nblocked-by: fix(auth): update auth\n"
+	payload := `[{"title":"fix(auth): update auth","body":` + strconv.Quote(highBody) + `},{"title":"feat(util): follow-up","body":` + strconv.Quote(depBody) + `}]`
+	r, gh, _, _ := newRunner(t, payload)
+	r.Opts.AutoTriage = true
+	r.Opts.StateDir = t.TempDir()
+	r.Opts.RepoSlug = "acme/widgets"
+
+	res, err := r.Say(context.Background(), "auth then util")
+	if err != nil {
+		t.Fatalf("Say AutoTriage error: %v", err)
+	}
+	if !reflect.DeepEqual(gh.Created[1].Labels, []string{"risk:b", "needs-review"}) {
+		t.Errorf("dependent draft labels = %v, want [risk:b needs-review]", gh.Created[1].Labels)
+	}
+	if len(res.Assessments) != 2 || res.Assessments[1].AutoStart {
+		t.Errorf("dependent assessment should be downgraded: %+v", res.Assessments)
+	}
+}
+
+func TestSay_AutoTriageFreezeFailureRollsBack(t *testing.T) {
+	lowBody := "## Mode\nimplement\n\n## Goal\nadd helper\n\n## 受入条件\n\n- [ ] `go test ./...`\n\n## スコープ外\n\n- none\n\n## シナリオ\n\n1. `go test ./...`\n\n## Open questions\nnone\n"
+	r, gh, _, _ := newRunner(t, `[{"title":"feat(util): helper","body":`+strconv.Quote(lowBody)+`}]`)
+	// Make StateDir a regular file so scenario freeze fails with ENOTDIR.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.Opts.AutoTriage = true
+	r.Opts.StateDir = blocker
+	r.Opts.RepoSlug = "acme/widgets"
+
+	res, err := r.Say(context.Background(), "add helper")
+	if err == nil {
+		t.Fatal("expected error when scenario freeze fails")
+	}
+	if len(res.Created) != 1 {
+		t.Fatalf("Created = %+v", res.Created)
+	}
+	num := res.Created[0].Number
+	if !slices.Contains(gh.RemovedLabels, testutil.LabelCall{Number: num, Label: "ready"}) {
+		t.Errorf("ready label not removed on rollback: %+v", gh.RemovedLabels)
+	}
+	if !slices.Contains(gh.RemovedLabels, testutil.LabelCall{Number: num, Label: "risk:a"}) {
+		t.Errorf("risk:a label not removed on rollback: %+v", gh.RemovedLabels)
+	}
+	if !slices.Contains(gh.AddedLabels, testutil.LabelCall{Number: num, Label: "needs-review"}) {
+		t.Errorf("needs-review label not added on rollback: %+v", gh.AddedLabels)
+	}
+	if !slices.Contains(gh.AddedLabels, testutil.LabelCall{Number: num, Label: "risk:b"}) {
+		t.Errorf("risk:b label not added on rollback: %+v", gh.AddedLabels)
+	}
+}
+
+func TestSay_AutoTriageRedraft(t *testing.T) {
+	lowBody := "## Mode\nimplement\n\n## Goal\nadd helper\n\n## 受入条件\n\n- [ ] `go test ./...`\n\n## スコープ外\n\n- none\n\n## シナリオ\n\n1. `go test ./...`\n\n## Open questions\nnone\n"
+	highBody := "## Mode\nimplement\n\n## Goal\nedit payments\n\n## Scope\npayments/stripe.go\n\n## 受入条件\n\n- [ ] `go test ./...`\n\n## スコープ外\n\n- none\n\n## シナリオ\n\n1. `go test ./...`\n\n## Open questions\nnone\n"
+
+	t.Run("low-risk redraft promotes to risk:a + ready", func(t *testing.T) {
+		r, gh, _, _ := newRunner(t, `{"title":"feat(util): helper","body":`+strconv.Quote(lowBody)+`}`)
+		gh.Issues[5] = ports.Issue{Number: 5, Title: "old", Body: "old body", Labels: []string{"needs-review", "risk:b"}}
+		r.Opts.Redraft = 5
+		r.Opts.AutoTriage = true
+		r.Opts.StateDir = t.TempDir()
+		r.Opts.RepoSlug = "acme/widgets"
+
+		res, err := r.Say(context.Background(), "make it ready")
+		if err != nil {
+			t.Fatalf("redraft: %v", err)
+		}
+		if !res.Settled {
+			t.Errorf("res.Settled = false, want true")
+		}
+		if !slices.Contains(gh.AddedLabels, testutil.LabelCall{Number: 5, Label: "risk:a"}) ||
+			!slices.Contains(gh.AddedLabels, testutil.LabelCall{Number: 5, Label: "ready"}) {
+			t.Errorf("AddedLabels = %+v", gh.AddedLabels)
+		}
+		if !slices.Contains(gh.RemovedLabels, testutil.LabelCall{Number: 5, Label: "needs-review"}) ||
+			!slices.Contains(gh.RemovedLabels, testutil.LabelCall{Number: 5, Label: "risk:b"}) {
+			t.Errorf("RemovedLabels = %+v", gh.RemovedLabels)
+		}
+	})
+
+	t.Run("high-risk redraft keeps risk:b + needs-review with reason comment", func(t *testing.T) {
+		r, gh, _, _ := newRunner(t, `{"title":"feat(pay): stripe","body":`+strconv.Quote(highBody)+`}`)
+		gh.Issues[6] = ports.Issue{Number: 6, Title: "old", Body: "old body", Labels: []string{"needs-review"}}
+		r.Opts.Redraft = 6
+		r.Opts.AutoTriage = true
+		r.Opts.HighRiskPaths = []string{"payments/*"}
+		r.Opts.StateDir = t.TempDir()
+		r.Opts.RepoSlug = "acme/widgets"
+
+		res, err := r.Say(context.Background(), "touch payments")
+		if err != nil {
+			t.Fatalf("redraft: %v", err)
+		}
+		if res.Settled {
+			t.Errorf("res.Settled = true, want false")
+		}
+		if !slices.Contains(gh.AddedLabels, testutil.LabelCall{Number: 6, Label: "risk:b"}) ||
+			!slices.Contains(gh.AddedLabels, testutil.LabelCall{Number: 6, Label: "needs-review"}) {
+			t.Errorf("AddedLabels = %+v", gh.AddedLabels)
+		}
+		if len(gh.Comments) == 0 || !strings.Contains(gh.Comments[0].Body, "payments/stripe.go") {
+			t.Errorf("Comments = %+v, want matched path reason", gh.Comments)
+		}
+	})
 }
 
