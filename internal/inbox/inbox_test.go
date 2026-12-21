@@ -634,17 +634,18 @@ func TestFooter_ContextDependentActions(t *testing.T) {
 	}
 }
 
-func TestFooter_WrapsToTerminalWidth(t *testing.T) {
+func TestFooter_SingleLineDropsLowPriorityKeepsHelp(t *testing.T) {
 	m := Model{sections: []Section{{Kind: KindMerged, Items: []Item{{Number: 1, Kind: KindMerged}}}}, width: 35, expanded: true}
 	m.cursor = 1
 	got := m.footer()
-	if strings.Count(got, "\n") == 0 {
-		t.Fatalf("footer did not wrap at width: %q", got)
+	if strings.Count(got, "\n") != 0 {
+		t.Fatalf("footer must stay 1 line fixed at narrow width, got: %q", got)
 	}
-	for _, line := range strings.Split(got, "\n") {
-		if len([]rune(line)) > 35 {
-			t.Errorf("footer line exceeds width: %q", line)
-		}
+	if cellWidth(got) > 35 {
+		t.Errorf("footer exceeds width 35 (%d cells): %q", cellWidth(got), got)
+	}
+	if !strings.Contains(got, "[?] Help") {
+		t.Errorf("footer must keep [?] Help pinned at narrow width: %q", got)
 	}
 }
 
@@ -895,32 +896,34 @@ func TestRestoreSelection_FollowsApprovedIssueToBacklog(t *testing.T) {
 	}
 }
 
-func TestLogPane_AlwaysVisibleWithLatestEntries(t *testing.T) {
-	// Issue #196: the list view always shows a log pane with the latest entries.
-	m := Model{width: 120}
-	for i := 1; i <= logPaneEntries+2; i++ {
-		m.addLog(strings.Repeat("x", i))
+func TestTicker_ShowsLatestLogAndHintNoMultiRowPane(t *testing.T) {
+	m := Model{width: 120, height: 24}
+	for i := 1; i <= 7; i++ {
+		m.addLog(fmt.Sprintf("ev-%d", i))
 	}
 	v := m.View()
-	if !strings.Contains(v, "Log") {
-		t.Fatalf("log pane header missing:\n%s", v)
+	if !strings.Contains(v, "[L] Log") {
+		t.Fatalf("ticker [L] Log hint missing:\n%s", v)
 	}
-	for i := 3; i <= logPaneEntries+2; i++ {
-		if !strings.Contains(v, strings.Repeat("x", i)) {
-			t.Errorf("latest entry %q missing from pane:\n%s", strings.Repeat("x", i), v)
-		}
+	if !strings.Contains(v, "ev-7") {
+		t.Errorf("latest entry ev-7 missing from ticker:\n%s", v)
 	}
-	// The oldest entries ("x" and "xx" lines) must have fallen off: a line
-	// ending "] x " (single x plus padding) belongs only to the oldest entry.
-	if strings.Contains(v, "] x ") || strings.Contains(v, "] xx ") {
-		t.Errorf("entries beyond the last %d must fall off the pane:\n%s", logPaneEntries, v)
+	if strings.Contains(v, "ev-6") || strings.Contains(v, "ev-1") {
+		t.Errorf("old entries must not occupy a multi-row log pane:\n%s", v)
+	}
+	if strings.Contains(v, "─ Log ─") {
+		t.Errorf("legacy 7-row log pane header must be removed:\n%s", v)
 	}
 }
 
-func TestLogPane_ReservesBodyHeight(t *testing.T) {
-	m := Model{height: 40}
-	if got, want := m.bodyHeightFor(1+logPaneHeight), m.bodyHeightFor(1)-logPaneHeight; got != want {
-		t.Errorf("bodyHeightFor with pane = %d, want %d (pane must shrink the body)", got, want)
+func TestBodyHeight_Chrome4LinesAndNeedsEnable(t *testing.T) {
+	m := Model{height: 24}
+	if got := m.bodyHeightFor(1); got != 20 {
+		t.Errorf("bodyHeightFor(1) = %d, want 20 (4 chrome lines)", got)
+	}
+	m.needsEnable = true
+	if got := m.bodyHeightFor(1); got != 19 {
+		t.Errorf("bodyHeightFor(1) with needsEnable = %d, want 19 (5 chrome lines)", got)
 	}
 }
 
@@ -1694,12 +1697,11 @@ func TestLoadedMsg_SetsSummaryStatusAndLog(t *testing.T) {
 	next, _ := m.Update(msg)
 	m = next.(Model)
 
-	want := "Loaded: 0 inbox items (5 open issues in repo without lead labels)"
-	if m.status != want {
-		t.Errorf("status = %q, want %q", m.status, want)
+	if m.status != "" {
+		t.Errorf("status after loadedMsg = %q, want empty (no Loaded: double display)", m.status)
 	}
 	if len(m.Logs()) == 0 || !strings.Contains(m.Logs()[len(m.Logs())-1], "5 open issues") {
-		t.Errorf("logs should record loaded summary, got: %v", m.Logs())
+		t.Errorf("logs should record synced summary, got: %v", m.Logs())
 	}
 }
 

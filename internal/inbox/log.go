@@ -61,64 +61,33 @@ func (m Model) updateLog(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// logPaneEntries is the number of event log lines in the always-on log
-// pane below the list (issue #196).
-const logPaneEntries = 5
-
-// logPaneHeight is the total rows the pane occupies: header + entries +
-// closing rule. viewList reserves this from the body height.
-const logPaneHeight = logPaneEntries + 2
-
-// viewLogPane renders the always-on message/log pane: a header plus the
-// latest entries, oldest first. Empty slots are blank so the pane keeps
-// a constant height.
-func (m Model) viewLogPane(w int) string {
-	var b strings.Builder
-	ch := "─"
-	if m.theme != nil && m.theme.Mode() == ModePlain {
-		ch = "-"
-	}
-	title := ch + " Log "
-	header := title + strings.Repeat(ch, max(0, w-len([]rune(title))))
-	if m.theme != nil {
-		header = m.theme.Render(header, TokenFgSecondary, TokenBgCanvas, false, false, false)
-	}
-	b.WriteString(header + "\n")
-	entries := m.logs
-	if len(entries) > logPaneEntries {
-		entries = entries[len(entries)-logPaneEntries:]
-	}
-	for _, e := range entries {
-		line := padRight(truncTail(e, w), w)
-		if m.theme != nil {
-			line = m.theme.Render(line, TokenFgSecondary, TokenBgCanvas, false, false, false)
-		}
-		b.WriteString(line + "\n")
-	}
-	for i := len(entries); i < logPaneEntries; i++ {
-		b.WriteString(padRight("", w) + "\n")
-	}
-	return b.String()
-}
-
 func (m Model) viewLog() string {
 	var b strings.Builder
 	w := m.screenWidth()
 	b.WriteString(m.headerLine(w) + "\n")
-	b.WriteString(padRight("Event Log & Status History", w) + "\n")
+	title := m.fillLine("Event Log & Status History", w, TokenBgCanvas)
+	if m.theme != nil {
+		title = m.fillLine(m.theme.Render("Event Log & Status History", TokenFgPrimary, TokenBgCanvas, true, false, false), w, TokenBgCanvas)
+	}
+	b.WriteString(title + "\n")
 	b.WriteString(m.ruleW(w) + "\n")
 
-	footerStr := "[↑/↓] Scroll   [Esc/q/L] Back to list"
+	footerStr := m.footer()
 	footerLines := strings.Count(footerStr, "\n") + 1
-	bodyH := m.bodyHeightFor(footerLines)
-	if bodyH < 1 {
-		bodyH = 10
+	// Fixed rows: header(1) + title(1) + top rule(1) + bottom rule(1) + footer.
+	bodyH := 10
+	if m.height > 0 {
+		bodyH = max(1, m.height-4-footerLines)
 	}
 
 	if len(m.logs) == 0 {
-		b.WriteString(padRight("No log entries yet.", w) + "\n")
+		empty := "No log entries yet."
+		if m.theme != nil {
+			empty = m.theme.Render(empty, TokenFgSecondary, TokenBgCanvas, false, false, false)
+		}
+		b.WriteString(m.fillLine(empty, w, TokenBgCanvas) + "\n")
 		for i := 1; i < bodyH; i++ {
-			b.WriteString(padRight("", w) + "\n")
+			b.WriteString(m.fillLine("", w, TokenBgCanvas) + "\n")
 		}
 	} else {
 		start := m.logOffset
@@ -127,23 +96,20 @@ func (m Model) viewLog() string {
 		}
 		rendered := 0
 		for i := start; i < len(m.logs) && rendered < bodyH; i++ {
-			line := padRight(truncTail(m.logs[i], w), w)
+			line := truncTail(Sanitize(m.logs[i]), w)
 			if m.theme != nil {
 				line = m.theme.Render(line, TokenFgPrimary, TokenBgCanvas, false, false, false)
 			}
-			b.WriteString(line + "\n")
+			b.WriteString(m.fillLine(line, w, TokenBgCanvas) + "\n")
 			rendered++
 		}
 		for rendered < bodyH {
-			b.WriteString(padRight("", w) + "\n")
+			b.WriteString(m.fillLine("", w, TokenBgCanvas) + "\n")
 			rendered++
 		}
 	}
 
 	b.WriteString(m.ruleW(w) + "\n")
-	if m.theme != nil {
-		footerStr = m.theme.Render(footerStr, TokenFgSecondary, TokenBgCanvas, false, false, false)
-	}
-	b.WriteString(padRight(footerStr, w) + "\n")
+	b.WriteString(footerStr + "\n")
 	return b.String()
 }

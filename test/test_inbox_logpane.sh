@@ -65,22 +65,25 @@ EOF
 CGO_ENABLED=0 go build -o "$tmp/lead" ./cmd/lead || fail "go build failed"
 cd "$repo"
 
-# Reload appends a "Loaded: ..." entry to the event log; the always-on
-# log pane must show the pane header and that entry in the final screen.
+# Reload appends a "Synced ..." entry to the event log; the 1-line ticker
+# must show that latest entry alongside the [L] Log hint, and L opens the
+# full-screen Event Log overlay containing the history.
 : > "$GH_LOG"
 out="$(LEAD_TEST_INBOX_KEYS=R,q "$tmp/lead" 2>&1)" || fail "headless R,q exited non-zero: $out"
 
-# List itself must keep working alongside the pane.
+# List itself must keep working alongside the ticker.
 case "$out" in *"#7"*) ;; *) fail "issue #7 missing from list: $out";; esac
 
-# Pane header present.
-case "$out" in *"Log"*) ;; *) fail "log pane header missing: $out";; esac
+# Legacy multi-row log pane header must be gone.
+case "$out" in *"─ Log ─"*) fail "legacy 7-row log pane header still present: $out";; esac
 
-# The latest log entry ("Loaded: ...") must render after the pane header,
-# i.e. inside the pane. Compare last occurrences: the dump contains the
-# initial screen too, so only the final screen counts.
-pos_pane="$(printf '%s\n' "$out" | awk '/Log/{p=NR} END{print p+0}')"
-pos_loaded="$(printf '%s\n' "$out" | awk '/Loaded:/{p=NR} END{print p+0}')"
-[ "$pos_loaded" -gt "$pos_pane" ] || fail "latest log entry not inside pane (loaded=$pos_loaded pane=$pos_pane): $out"
+# Latest Synced entry and [L] Log hint must share the 1-line ticker.
+ticker_line="$(printf '%s\n' "$out" | awk '/\[L\] Log/{line=$0} END{print line}')"
+[ -n "$ticker_line" ] || fail "1-line ticker [L] Log hint missing: $out"
+case "$ticker_line" in *"Synced "*) ;; *) fail "latest Synced entry not on 1-line ticker ($ticker_line): $out";; esac
 
-echo "log-pane tests passed"
+# Pressing L opens the full-screen Event Log overlay showing the entry.
+out_log="$(LEAD_TEST_INBOX_KEYS=R,L "$tmp/lead" 2>&1)" || fail "headless R,L exited non-zero: $out_log"
+case "$out_log" in *"Event Log & Status History"*"Synced "*) ;; *) fail "modeLog overlay missing Synced entry: $out_log";; esac
+
+echo "log-ticker & overlay tests passed"
