@@ -69,12 +69,35 @@ var tokenColors = map[Token]colorDef{
 	TokenStatusSuccess: {darkRGB: "#88C99A", lightRGB: "#216E39", dark256: 115, light256: 22, ansi: 2},
 }
 
+// styleSet holds prebuilt lipgloss styles cached at NewTheme time so hot
+// render loops avoid calling NewStyle() per frame or per cell.
+type styleSet struct {
+	bgCanvas      lipgloss.Style
+	bgSurface     lipgloss.Style
+	bgSelection   lipgloss.Style
+	borderStrong  lipgloss.Style
+	borderMuted   lipgloss.Style
+	accentOnSel   lipgloss.Style
+	diffAdd       lipgloss.Style
+	diffDel       lipgloss.Style
+	diffHunk      lipgloss.Style
+	diffHeader    lipgloss.Style
+	diffPlain     lipgloss.Style
+	settingsTitle lipgloss.Style
+	settingsLabel lipgloss.Style
+	settingsDesc  lipgloss.Style
+	badgeActive   lipgloss.Style
+	badgeInactive lipgloss.Style
+	settingsBox   lipgloss.Style
+}
+
 // Theme maps semantic tokens to SGR sequences for a resolved Mode and profile.
 type Theme struct {
 	mode     Mode
 	profile  termenv.Profile
 	renderer *lipgloss.Renderer
 	out      io.Writer
+	styles   styleSet
 }
 
 // ValidateTheme checks that a LEAD_THEME value is one of the accepted names.
@@ -131,7 +154,76 @@ func NewTheme(mode Mode, profile termenv.Profile, out io.Writer) *Theme {
 		out = os.Stdout
 	}
 	renderer := lipgloss.NewRenderer(out, termenv.WithProfile(profile))
-	return &Theme{mode: mode, profile: profile, renderer: renderer, out: out}
+	t := &Theme{mode: mode, profile: profile, renderer: renderer, out: out}
+	t.styles = t.buildStyles()
+	return t
+}
+
+func (t *Theme) tokenColor(tok Token) lipgloss.TerminalColor {
+	c, ok := tokenColors[tok]
+	if !ok {
+		return nil
+	}
+	return t.colorFor(c)
+}
+
+func (t *Theme) makeStyle(fg, bg Token, bold, reverse, underline bool) lipgloss.Style {
+	s := t.renderer.NewStyle()
+	if col := t.tokenColor(fg); col != nil {
+		s = s.Foreground(col)
+	}
+	if col := t.tokenColor(bg); col != nil {
+		s = s.Background(col)
+	}
+	if bold {
+		s = s.Bold(true)
+	}
+	if reverse {
+		s = s.Reverse(true)
+	}
+	if underline {
+		s = s.Underline(true)
+	}
+	return s
+}
+
+func (t *Theme) buildStyles() styleSet {
+	revSel := t.mode == ModeTerminal || t.mode == ModeMonochrome
+	border := lipgloss.RoundedBorder()
+	if t.mode == ModePlain || t.profile == termenv.Ascii {
+		border = lipgloss.Border{
+			Top: "-", Bottom: "-", Left: "|", Right: "|",
+			TopLeft: "+", TopRight: "+", BottomLeft: "+", BottomRight: "+",
+		}
+	}
+	boxStyle := t.renderer.NewStyle().BorderStyle(border).Padding(1, 2)
+	if col := t.tokenColor(TokenBorderStrong); col != nil {
+		boxStyle = boxStyle.BorderForeground(col)
+	}
+	if col := t.tokenColor(TokenBgSurface); col != nil {
+		boxStyle = boxStyle.Background(col).BorderBackground(col)
+	}
+	activeBadge := t.makeStyle(TokenFgSelection, TokenBgSelection, true, revSel, false).Padding(0, 1)
+	inactiveBadge := t.makeStyle(TokenFgSecondary, TokenBgCanvas, false, false, false).Padding(0, 1)
+	return styleSet{
+		bgCanvas:      t.makeStyle("", TokenBgCanvas, false, false, false),
+		bgSurface:     t.makeStyle("", TokenBgSurface, false, false, false),
+		bgSelection:   t.makeStyle("", TokenBgSelection, false, false, false),
+		borderStrong:  t.makeStyle(TokenBorderStrong, TokenBgCanvas, false, false, false),
+		borderMuted:   t.makeStyle(TokenBorderMuted, TokenBgCanvas, false, false, false),
+		accentOnSel:   t.makeStyle(TokenAccentPrimary, TokenBgSelection, true, revSel, false),
+		diffAdd:       t.makeStyle(TokenStatusSuccess, TokenBgSurface, false, false, false),
+		diffDel:       t.makeStyle(TokenStatusError, TokenBgSurface, false, false, false),
+		diffHunk:      t.makeStyle(TokenAccentPrimary, TokenBgSurface, true, false, false),
+		diffHeader:    t.makeStyle(TokenFgEmphasis, TokenBgSurface, true, false, false),
+		diffPlain:     t.makeStyle(TokenFgPrimary, TokenBgSurface, false, false, false),
+		settingsTitle: t.makeStyle(TokenAccentPrimary, TokenBgSurface, true, false, false),
+		settingsLabel: t.makeStyle(TokenFgPrimary, TokenBgSurface, true, false, false),
+		settingsDesc:  t.makeStyle(TokenFgSecondary, TokenBgSurface, false, false, false),
+		badgeActive:   activeBadge,
+		badgeInactive: inactiveBadge,
+		settingsBox:   boxStyle,
+	}
 }
 
 // Mode returns the resolved rendering mode.
@@ -203,10 +295,52 @@ func (t *Theme) colorFor(c colorDef) lipgloss.TerminalColor {
 
 // Accent renders the primary accent color (selected row marker, preview number).
 func (t *Theme) Accent(text string, bold bool) string {
-	if t.mode == ModeTerminal || t.mode == ModeMonochrome {
-		return t.Render(text, TokenAccentPrimary, "", bold, false, false)
-	}
 	return t.Render(text, TokenAccentPrimary, "", bold, false, false)
+}
+
+// AccentOnSelection renders the selected-row cursor prefix with the selection
+// background so there is no uncolored gap before the rest of the selected row.
+func (t *Theme) AccentOnSelection(text string, bold bool) string {
+	text = Sanitize(text)
+	if t.mode == ModePlain {
+		return asciiReplace(text)
+	}
+	if !bold {
+		revSel := t.mode == ModeTerminal || t.mode == ModeMonochrome
+		return t.Render(text, TokenAccentPrimary, TokenBgSelection, false, revSel, false)
+	}
+	return t.styles.accentOnSel.Render(text)
+}
+
+// bgPad renders pure whitespace with the token's background via prebuilt styles.
+func (t *Theme) bgPad(pad string, bg Token) string {
+	if pad == "" || t == nil || t.mode == ModePlain || t.mode == ModeMonochrome || t.profile == termenv.Ascii {
+		return pad
+	}
+	switch bg {
+	case TokenBgCanvas:
+		return t.styles.bgCanvas.Render(pad)
+	case TokenBgSurface:
+		return t.styles.bgSurface.Render(pad)
+	case TokenBgSelection:
+		return t.styles.bgSelection.Render(pad)
+	default:
+		return pad
+	}
+}
+
+// FillLine pads styled text to w display cells, filling trailing whitespace with
+// bg so TrueColor dark/light themes never leak terminal default background.
+func (t *Theme) FillLine(styled string, w int, bg Token) string {
+	d := w - lipgloss.Width(styled)
+	if d <= 0 {
+		return styled
+	}
+	pad := strings.Repeat(" ", d)
+	if t == nil || t.mode == ModePlain || t.profile == termenv.Ascii {
+		return styled + pad
+	}
+	return styled + t.bgPad(pad, bg)
 }
 
 // Selected renders text for the selected row. In terminal/monochrome it uses
@@ -285,12 +419,71 @@ func (t *Theme) Cursor(text string) string {
 	return t.Render(text, TokenFgPrimary, TokenBgCanvas, false, true, false)
 }
 
-// Border returns a single border character with the strong/muted token.
+// Border returns a single border character with the strong/muted token and
+// canvas background so split pane dividers never leak background color.
 func (t *Theme) Border(strong bool) string {
+	ch := "─"
 	if strong {
-		return t.Render("│", TokenBorderStrong, "", false, false, false)
+		ch = "│"
 	}
-	return t.Render("─", TokenBorderMuted, "", false, false, false)
+	if t.mode == ModePlain {
+		return asciiReplace(ch)
+	}
+	if strong {
+		return t.styles.borderStrong.Render(ch)
+	}
+	return t.styles.borderMuted.Render(ch)
+}
+
+type diffLineKind uint8
+
+const (
+	diffKindPlain diffLineKind = iota
+	diffKindAdd
+	diffKindDel
+	diffKindHunk
+	diffKindHeader
+)
+
+func classifyDiffLine(l string) diffLineKind {
+	switch {
+	case strings.HasPrefix(l, "diff --git"), strings.HasPrefix(l, "+++"), strings.HasPrefix(l, "---"):
+		return diffKindHeader
+	case strings.HasPrefix(l, "@@"):
+		return diffKindHunk
+	case strings.HasPrefix(l, "+"):
+		return diffKindAdd
+	case strings.HasPrefix(l, "-"):
+		return diffKindDel
+	default:
+		return diffKindPlain
+	}
+}
+
+// HighlightDiffLine styles a single unified diff line using prebuilt theme styles.
+func (t *Theme) HighlightDiffLine(line string) string {
+	return t.HighlightDiffKind(line, classifyDiffLine(line))
+}
+
+// HighlightDiffKind styles a line (including wrapped continuations) with the
+// given unified diff classification on TokenBgSurface.
+func (t *Theme) HighlightDiffKind(line string, kind diffLineKind) string {
+	line = Sanitize(line)
+	if t.mode == ModePlain {
+		return asciiReplace(line)
+	}
+	switch kind {
+	case diffKindAdd:
+		return t.styles.diffAdd.Render(line)
+	case diffKindDel:
+		return t.styles.diffDel.Render(line)
+	case diffKindHunk:
+		return t.styles.diffHunk.Render(line)
+	case diffKindHeader:
+		return t.styles.diffHeader.Render(line)
+	default:
+		return t.styles.diffPlain.Render(line)
+	}
 }
 
 // Preview renders a line of preview text with diff syntax and semantic structure highlighting.
@@ -363,7 +556,8 @@ func asciiReplace(s string) string {
 		"▸", ">",
 		"─", "-",
 		"│", "|",
-		"…", "...",
+		"…", "~",
+		"⚙", "*",
 	)
 	return r.Replace(s)
 }

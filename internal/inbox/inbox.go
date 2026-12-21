@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattn/go-runewidth"
 	"github.com/muesli/termenv"
 
 	"github.com/kuwa72/lead-cli/internal/dispatch"
@@ -680,21 +681,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		totalActive := reviewCount + blockedCount + readyCount
-		var statusText string
+		var logText string
 		if totalActive == 0 {
 			if msg.repoOpenCount > 0 {
-				statusText = fmt.Sprintf("Loaded: 0 inbox items (%d open issues in repo without lead labels)", msg.repoOpenCount)
+				logText = fmt.Sprintf("Synced 0 inbox items (%d open issues in repo without lead labels)", msg.repoOpenCount)
 			} else {
-				statusText = "Loaded: 0 open issues in repo"
+				logText = "Synced 0 open issues in repo"
 			}
 		} else {
-			statusText = fmt.Sprintf("Loaded: %d needs-review, %d blocked, %d ready (%d open in repo)", reviewCount, blockedCount, readyCount, msg.repoOpenCount)
+			logText = fmt.Sprintf("Synced %d active (%d open in repo)", totalActive, msg.repoOpenCount)
 		}
-		m.addLog(statusText)
+		m.addLog(logText)
+		if m.status == "cached" {
+			m.status = ""
+		}
 		var statusCmd tea.Cmd
-		if m.status == "" || m.status == "cached" {
-			statusCmd = m.setStatus(statusText)
-		}
 		// In headless mode, load the preview only on reloads (not on the very
 		// first load) so tests that start with a key sequence do not observe a
 		// preview fetch; interactive mode loads the initial preview immediately.
@@ -1776,7 +1777,15 @@ func (m Model) rule() string {
 	if m.theme != nil && m.theme.Mode() == ModePlain {
 		char = "-"
 	}
-	return strings.Repeat(char, w)
+	cw := runewidth.StringWidth(char)
+	if cw <= 0 {
+		cw = 1
+	}
+	line := strings.Repeat(char, w/cw)
+	if rem := w % cw; rem > 0 {
+		line += strings.Repeat(" ", rem)
+	}
+	return line
 }
 
 func (m Model) now() time.Time {
@@ -1786,24 +1795,169 @@ func (m Model) now() time.Time {
 	return time.Now()
 }
 
+func (m Model) syncBadge() (text string, tok Token) {
+	switch {
+	case m.loading:
+		return "⟳ syncing", TokenStatusInfo
+	case m.loadErr != nil && m.hasAnyItems():
+		return "! stale", TokenStatusWarning
+	case m.loadErr != nil:
+		return "✗ error", TokenStatusError
+	case !m.refreshedAt.IsZero():
+		return "◉ live " + m.refreshedAt.Format("15:04"), TokenStatusSuccess
+	default:
+		return "", TokenFgSecondary
+	}
+}
+
+func (m Model) compactCounts() (parts []string, kinds []Kind) {
+	glyphs := map[Kind]string{
+		KindBlocked:     "!",
+		KindNeedsReview: "◉",
+		KindRunning:     "◦",
+		KindReady:       "✓",
+		KindMerged:      "✓",
+	}
+	for _, k := range []Kind{KindBlocked, KindNeedsReview, KindRunning, KindReady} {
+		n := 0
+		for _, s := range m.sections {
+			if s.Kind == k {
+				n = len(s.Items)
+				break
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s%d", glyphs[k], n))
+		kinds = append(kinds, k)
+	}
+	return parts, kinds
+}
+
+func (m Model) fullCounts() (parts []string, kinds []Kind) {
+	for _, s := range m.sections {
+		suffix := fmt.Sprintf("%d", len(s.Items))
+		if s.Truncated {
+			suffix += "+"
+		}
+		parts = append(parts, s.Kind.Title()+" "+suffix)
+		kinds = append(kinds, s.Kind)
+	}
+	return parts, kinds
+}
+
 func (m Model) headerLine(w int) string {
-	left := "lead"
+	app := "lead"
 	if m.opts.Repo != "" {
-		left += " — " + Sanitize(m.opts.Repo)
+		app += " — " + Sanitize(m.opts.Repo)
 	}
-	right := fmt.Sprintf("Running %d / parallel %d", m.runningCount(), m.opts.Parallel)
-	if m.loading {
-		right += "   ⟳ Loading…"
-	} else if age := relAge(m.refreshedAt, m.now()); age != "" {
-		right += "   ⟳ " + age
+	syncText, syncTok := m.syncBadge()
+	runCand := ""
+	if m.opts.Parallel > 0 {
+		runCand = fmt.Sprintf("Running %d / parallel %d", m.runningCount(), m.opts.Parallel)
 	}
-	leftSpace := w - cellWidth(right)
-	left = truncTail(left, leftSpace-2)
-	plain := padRight(left, leftSpace) + right
+
+	fullParts, fullKinds := m.fullCounts()
+	fullJoined := strings.Join(fullParts, "  ")
+	compactParts, compactKinds := m.compactCounts()
+	compactJoined := strings.Join(compactParts, " ")
+
+	fits := func(appStr, countsStr, runStr string) bool {
+		total := cellWidth(appStr)
+		if countsStr != "" {
+			total += 2 + cellWidth(countsStr)
+		}
+		if runStr != "" {
+			total += 2 + cellWidth(runStr)
+		}
+		if syncText != "" {
+			total += 2 + cellWidth(syncText)
+		}
+		return total <= w
+	}
+
+	leftCounts := ""
+	runPart := ""
+	var countParts []string
+	var countKinds []Kind
+	countSep := "  "
+	switch {
+	case len(fullParts) > 0 && runCand != "" && fits(app, fullJoined, runCand):
+		leftCounts, countParts, countKinds, countSep, runPart = fullJoined, fullParts, fullKinds, "  ", runCand
+	case len(fullParts) > 0 && fits(app, fullJoined, ""):
+		leftCounts, countParts, countKinds, countSep = fullJoined, fullParts, fullKinds, "  "
+	case len(compactParts) > 0 && runCand != "" && fits(app, compactJoined, runCand):
+		leftCounts, countParts, countKinds, countSep, runPart = compactJoined, compactParts, compactKinds, " ", runCand
+	case len(compactParts) > 0 && fits(app, compactJoined, ""):
+		leftCounts, countParts, countKinds, countSep = compactJoined, compactParts, compactKinds, " "
+	default:
+		rightW := cellWidth(syncText)
+		minGap := 0
+		if rightW > 0 {
+			minGap = 2
+		}
+		maxLeft := max(0, w-rightW-minGap)
+		if len(compactParts) > 0 && cellWidth(compactJoined)+2 < maxLeft {
+			app = truncTail(app, maxLeft-cellWidth(compactJoined)-2)
+			leftCounts, countParts, countKinds, countSep = compactJoined, compactParts, compactKinds, " "
+		} else {
+			app = truncTail(app, maxLeft)
+		}
+	}
+
+	right := syncText
+	if runPart != "" {
+		if syncText != "" {
+			right = runPart + "  " + syncText
+		} else {
+			right = runPart
+		}
+	}
+	rightW := cellWidth(right)
+
+	leftPlain := app
+	if leftCounts != "" {
+		leftPlain += "  " + leftCounts
+	}
+	gapW := max(0, w-cellWidth(leftPlain)-rightW)
 	if m.theme == nil {
-		return plain
+		return padRight(leftPlain+strings.Repeat(" ", gapW)+right, w)
 	}
-	return m.theme.Render(padRight(left, leftSpace), TokenFgEmphasis, TokenBgCanvas, true, false, false) + m.theme.Render(right, TokenFgSecondary, TokenBgCanvas, false, false, false)
+	if m.theme.Mode() == ModePlain || m.theme.Profile() == termenv.Ascii {
+		plain := padRight(leftPlain+strings.Repeat(" ", gapW)+right, w)
+		return m.theme.Render(plain, TokenFgEmphasis, TokenBgCanvas, false, false, false)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(m.theme.Render(app, TokenFgEmphasis, TokenBgCanvas, true, false, false))
+	if leftCounts != "" {
+		sb.WriteString(m.theme.bgPad("  ", TokenBgCanvas))
+		sepStyled := m.theme.bgPad(countSep, TokenBgCanvas)
+		for i, p := range countParts {
+			if i > 0 {
+				sb.WriteString(sepStyled)
+			}
+			has := false
+			for _, s := range m.sections {
+				if s.Kind == countKinds[i] && len(s.Items) > 0 {
+					has = true
+					break
+				}
+			}
+			sb.WriteString(m.theme.SectionHeader(countKinds[i], p, has))
+		}
+	}
+	if gapW > 0 {
+		sb.WriteString(m.theme.bgPad(strings.Repeat(" ", gapW), TokenBgCanvas))
+	}
+	if runPart != "" {
+		sb.WriteString(m.theme.Render(runPart, TokenFgSecondary, TokenBgCanvas, false, false, false))
+		if syncText != "" {
+			sb.WriteString(m.theme.bgPad("  ", TokenBgCanvas))
+		}
+	}
+	if syncText != "" {
+		sb.WriteString(m.theme.Render(syncText, syncTok, TokenBgCanvas, false, false, false))
+	}
+	return m.fillLine(sb.String(), w, TokenBgCanvas)
 }
 
 func (m Model) borderChar(strong bool) string {
@@ -1901,32 +2055,53 @@ func (m Model) statusLine(w int) string {
 	var s string
 	switch {
 	case m.loading && m.status == "cached":
-		s = "Showing cached data (fetching latest updates from GitHub...)"
+		s = "Showing cached data (syncing...)"
 	case m.status != "":
 		s = m.status
 	case m.loadErr != nil:
 		s = "Error: Could not load inbox. " + Sanitize(m.loadErr.Error())
 	case m.loading:
 		if m.opts.Repo != "" {
-			s = fmt.Sprintf("Fetching issues for %s from GitHub...", m.opts.Repo)
+			s = fmt.Sprintf("Fetching issues for %s...", m.opts.Repo)
 		} else {
-			s = "Fetching issues from GitHub..."
+			s = "Fetching issues..."
 		}
+	case len(m.logs) > 0:
+		s = m.logs[len(m.logs)-1]
 	default:
 		if m.inspectorFocus {
 			s = "Inspector focused — j/k scroll  1/2/3 tab  </> resize  Tab/Esc back"
 		} else {
-			s = "j/k move  Tab inspector  1/2/3 view  </> resize  Enter open  ? help  q quit"
-		}
-		if m.previewOverflows() {
-			s += "  J/K scroll preview"
+			s = "j/k move  Tab inspector  1/2/3 view  Enter open  ? help  q quit"
 		}
 	}
-	plain := padRight(truncTail(s, w), w)
+	scrollHint := ""
+	if m.status == "" && m.loadErr == nil && !m.loading && m.previewOverflows() {
+		scrollHint = "  J/K scroll"
+	}
+	hint := " [L] Log"
+	if cellWidth(hint) >= w {
+		hint = ""
+	}
+	leftBudget := w - cellWidth(hint)
+	if scrollHint != "" && cellWidth(scrollHint) < leftBudget {
+		baseBudget := leftBudget - cellWidth(scrollHint)
+		s = truncTail(Sanitize(s), baseBudget) + scrollHint
+	}
+	leftPlain := truncTail(Sanitize(s), leftBudget)
+	gapW := max(0, leftBudget-cellWidth(leftPlain))
 	if m.theme == nil {
-		return plain
+		return leftPlain + strings.Repeat(" ", gapW) + hint
 	}
-	return m.theme.Status(plain)
+	if m.theme.Mode() == ModePlain || m.theme.Profile() == termenv.Ascii {
+		return m.theme.Render(leftPlain+strings.Repeat(" ", gapW)+hint, TokenFgSecondary, TokenBgCanvas, false, false, false)
+	}
+	leftStyled := m.theme.Status(leftPlain)
+	if gapW > 0 {
+		leftStyled += m.theme.bgPad(strings.Repeat(" ", gapW), TokenBgCanvas)
+	}
+	hintStyled := m.theme.Render(hint, TokenAccentPrimary, TokenBgCanvas, false, false, false)
+	return m.fillLine(leftStyled+hintStyled, w, TokenBgCanvas)
 }
 
 func (m Model) viewList() string {
@@ -1937,27 +2112,31 @@ func (m Model) viewList() string {
 	w := m.screenWidth()
 	footerStr := m.footer()
 	footerLines := strings.Count(footerStr, "\n") + 1
-	bodyH := m.bodyHeightFor(footerLines + logPaneHeight)
+	bodyH := m.bodyHeightFor(footerLines)
 	rows := m.visible()
 
 	b.WriteString(m.headerLine(w) + "\n")
-	b.WriteString(m.summaryLine(w) + "\n")
 	if m.needsEnable {
 		b.WriteString(m.noticeLine(w) + "\n")
 	}
-	b.WriteString(m.ruleW(w) + "\n")
 
 	if m.isSplit() {
 		leftW, rightW := m.splitWidths(w)
 		cols := m.listColumns(leftW)
-		rightHeader := m.fitPreviewHeader(rightW - 1)
+		div := m.borderChar(true)
+		rightContentW := m.previewContentW(rightW)
+		gap := " "
+		if m.theme != nil {
+			gap = m.theme.bgPad(" ", TokenBgSurface)
+		}
+		rightHeader := m.fitPreviewHeader(rightContentW)
 		if m.theme != nil {
 			rightHeader = m.theme.Preview(rightHeader, true)
 		}
-		b.WriteString(m.columnHeaderLine(cols, leftW) + m.borderChar(true) + " " + rightHeader + "\n")
+		b.WriteString(m.columnHeaderLine(cols, leftW) + div + gap + m.fillLine(rightHeader, rightContentW, TokenBgSurface) + "\n")
 		bodyLines := m.bodyLines(rows, m.listTop, bodyH, leftW, cols)
-		preview := m.previewLines(rightW-1, bodyH)
-		titleLineCount := max(1, len(m.previewTitleLines(rightW-1, bodyH)))
+		preview := m.previewLines(rightContentW, bodyH)
+		titleLineCount := max(1, len(m.previewTitleLines(rightContentW, bodyH)))
 		for i := 0; i < bodyH; i++ {
 			left := ""
 			if i < len(bodyLines) {
@@ -1967,11 +2146,11 @@ func (m Model) viewList() string {
 			if i < len(preview) {
 				right = preview[i]
 			}
-			right = padRight(right, rightW-1)
+			right = padRight(right, rightContentW)
 			if m.theme != nil {
 				right = m.theme.Preview(right, i < titleLineCount)
 			}
-			b.WriteString(padRight(left, leftW) + m.borderChar(true) + " " + right + "\n")
+			b.WriteString(m.fillLine(left, leftW, TokenBgCanvas) + div + gap + m.fillLine(right, rightContentW, TokenBgSurface) + "\n")
 		}
 	} else {
 		cols := m.listColumns(w)
@@ -1982,17 +2161,18 @@ func (m Model) viewList() string {
 			if i < len(bodyLines) {
 				line = bodyLines[i]
 			}
-			b.WriteString(padRight(line, w) + "\n")
+			b.WriteString(m.fillLine(line, w, TokenBgCanvas) + "\n")
 		}
 	}
 
-	b.WriteString(m.ruleW(w) + "\n")
-	b.WriteString(m.viewLogPane(w))
-	b.WriteString(m.ruleW(w) + "\n")
 	if m.mode == modeInput {
 		row, col := m.inputCaretPos(b.String(), footerLines)
 		m.caret.set(row, col)
-		b.WriteString(m.renderInputLine() + "\n")
+		inputLine := m.renderInputLine()
+		if m.theme != nil && m.theme.Mode() != ModePlain && m.theme.Profile() != termenv.Ascii {
+			inputLine = m.fillLine(inputLine, w, TokenBgCanvas)
+		}
+		b.WriteString(inputLine + "\n")
 	} else {
 		b.WriteString(m.statusLine(w) + "\n")
 	}
@@ -2001,6 +2181,8 @@ func (m Model) viewList() string {
 }
 
 // bodyHeightFor is the number of body rows given the actual footer line count.
+// Fixed chrome is 4 lines: header(1) + colHdr(1) + ticker/input(1) + footer(1),
+// plus 1 line when the repository needsEnable notice is shown.
 func (m Model) bodyHeightFor(footerLines int) int {
 	if m.height <= 0 {
 		if n := len(m.visible()); n > 0 {
@@ -2008,65 +2190,83 @@ func (m Model) bodyHeightFor(footerLines int) int {
 		}
 		return 1
 	}
-	fixed := 6 + footerLines
+	fixed := 3 + footerLines
+	if m.needsEnable {
+		fixed++
+	}
 	if h := m.height - fixed; h > 0 {
 		return h
 	}
 	return 1
 }
 
+// footer renders a single fixed line of context-sensitive key hints, measuring
+// widths with lipgloss.Width / go-runewidth. When space is tight, low-priority
+// tokens are dropped from the right while [?] Help remains pinned.
 func (m Model) footer() string {
 	tokens := m.footerTokens()
 	width := m.width
 	if width <= 0 {
 		width = 78
 	}
-	var lineGroups [][]string
-	var curGroup []string
-	lineLen := 0
-	for _, token := range tokens {
-		tokLen := len([]rune(token))
-		candLen := tokLen
-		if lineLen > 0 {
-			candLen = lineLen + 3 + tokLen
-		}
-		if lineLen > 0 && candLen > width {
-			lineGroups = append(lineGroups, curGroup)
-			curGroup = []string{token}
-			lineLen = tokLen
-		} else {
-			curGroup = append(curGroup, token)
-			lineLen = candLen
+	const sepPlain = "   "
+	sepW := 3
+
+	helpIdx := -1
+	for i, tok := range tokens {
+		if strings.HasPrefix(tok, "[?] ") {
+			helpIdx = i
+			break
 		}
 	}
-	if len(curGroup) > 0 {
-		lineGroups = append(lineGroups, curGroup)
-	}
-	if m.theme == nil || m.theme.Mode() == ModePlain || m.theme.Profile() == termenv.Ascii {
-		var lines []string
-		for _, grp := range lineGroups {
-			lines = append(lines, strings.Join(grp, "   "))
-		}
-		plain := strings.Join(lines, "\n")
-		if m.theme == nil {
-			return plain
-		}
-		return m.theme.Render(plain, TokenFgSecondary, TokenBgCanvas, false, false, false)
-	}
-	var styledLines []string
-	sep := m.theme.Render("   ", TokenFgSecondary, TokenBgCanvas, false, false, false)
-	for _, grp := range lineGroups {
-		var styledTokens []string
-		for _, tok := range grp {
-			if isGlobalFooterToken(tok) {
-				styledTokens = append(styledTokens, m.theme.Render(tok, TokenFgSecondary, TokenBgCanvas, false, false, false))
-			} else {
-				styledTokens = append(styledTokens, m.theme.Render(tok, TokenAccentPrimary, TokenBgCanvas, true, false, false))
+
+	lineWidth := func(toks []string) int {
+		total := 0
+		for i, tok := range toks {
+			if i > 0 {
+				total += sepW
 			}
+			total += cellWidth(tok)
 		}
-		styledLines = append(styledLines, strings.Join(styledTokens, sep))
+		return total
 	}
-	return strings.Join(styledLines, "\n")
+
+	chosen := append([]string(nil), tokens...)
+	for len(chosen) > 1 && lineWidth(chosen) > width {
+		// Drop the rightmost non-help token.
+		dropIdx := len(chosen) - 1
+		if helpIdx >= 0 && dropIdx == helpIdx {
+			dropIdx--
+		}
+		if dropIdx < 0 {
+			break
+		}
+		chosen = append(chosen[:dropIdx], chosen[dropIdx+1:]...)
+		if helpIdx > dropIdx {
+			helpIdx--
+		}
+	}
+	if len(chosen) == 1 && cellWidth(chosen[0]) > width {
+		chosen[0] = truncTail(chosen[0], width)
+	}
+
+	if m.theme == nil {
+		return strings.Join(chosen, sepPlain)
+	}
+	if m.theme.Mode() == ModePlain || m.theme.Profile() == termenv.Ascii {
+		plain := truncTail(strings.Join(chosen, sepPlain), width)
+		return m.fillLine(m.theme.Render(plain, TokenFgSecondary, TokenBgCanvas, false, false, false), width, TokenBgCanvas)
+	}
+	sep := m.theme.bgPad(sepPlain, TokenBgCanvas)
+	var styledTokens []string
+	for _, tok := range chosen {
+		if isGlobalFooterToken(tok) {
+			styledTokens = append(styledTokens, m.theme.Render(tok, TokenFgSecondary, TokenBgCanvas, false, false, false))
+		} else {
+			styledTokens = append(styledTokens, m.theme.Render(tok, TokenAccentPrimary, TokenBgCanvas, true, false, false))
+		}
+	}
+	return m.fillLine(strings.Join(styledTokens, sep), width, TokenBgCanvas)
 }
 
 func isGlobalFooterToken(tok string) bool {
@@ -2147,34 +2347,70 @@ func itemMeta(it Item, now time.Time) string {
 
 func (m Model) viewDetail() string {
 	var b strings.Builder
-	b.WriteString(m.rule() + "\n")
+	w := m.screenWidth()
+	b.WriteString(m.headerLine(w) + "\n")
+	b.WriteString(m.ruleW(w) + "\n")
 	content := m.detailContent()
 	if content == "" {
 		content = "No issue selected."
 	}
-	w := m.screenWidth()
-	var lines []string
+	type detailLine struct {
+		text   string
+		inDiff bool
+		kind   diffLineKind
+	}
+	var lines []detailLine
+	diffSection := false
 	for _, l := range strings.Split(content, "\n") {
-		lines = append(lines, wrapCells(l, w)...)
+		if strings.HasPrefix(l, "diff --git") || strings.HasPrefix(l, "## PR diff") || strings.HasPrefix(l, "@@") {
+			diffSection = true
+		} else if strings.HasPrefix(l, "## ") && !strings.HasPrefix(l, "## PR diff") {
+			diffSection = false
+		}
+		dk := diffKindPlain
+		if diffSection {
+			dk = classifyDiffLine(l)
+		}
+		for _, wl := range wrapCells(Sanitize(l), w) {
+			lines = append(lines, detailLine{text: wl, inDiff: diffSection, kind: dk})
+		}
+	}
+	footerStr := m.footer()
+	footerLines := strings.Count(footerStr, "\n") + 1
+	bodyH := len(lines)
+	if m.height > 0 {
+		// header(1) + top rule(1) + bottom rule(1) + footer = 3 + footerLines.
+		bodyH = max(1, m.height-3-footerLines)
 	}
 	off := m.detailOffset
 	if off > len(lines)-1 {
 		off = max(0, len(lines)-1)
 	}
-	limit := len(lines)
-	if m.height > 0 {
-		limit = min(len(lines), off+max(1, m.height-4))
+	end := min(len(lines), off+bodyH)
+	for i := off; i < end; i++ {
+		dl := lines[i]
+		text := dl.text
+		if m.theme != nil && m.theme.Mode() != ModePlain && m.theme.Profile() != termenv.Ascii {
+			padded := padRight(text, w)
+			if dl.inDiff && dl.kind != diffKindPlain {
+				padded = m.theme.HighlightDiffKind(padded, dl.kind)
+			} else {
+				padded = m.theme.Preview(padded, i == 0 && off == 0)
+			}
+			text = m.fillLine(padded, w, TokenBgSurface)
+		} else if m.theme != nil {
+			text = m.theme.Render(text, TokenFgPrimary, TokenBgSurface, false, false, false)
+		}
+		b.WriteString(text + "\n")
 	}
-	for _, l := range lines[off:limit] {
-		b.WriteString(l + "\n")
+	if m.height > 0 && m.theme != nil && m.theme.Mode() != ModePlain && m.theme.Profile() != termenv.Ascii {
+		for i := end - off; i < bodyH; i++ {
+			b.WriteString(m.theme.bgPad(strings.Repeat(" ", w), TokenBgSurface) + "\n")
+		}
 	}
-	b.WriteString(m.rule() + "\n")
-	b.WriteString(m.footer() + "\n")
-	out := b.String()
-	if m.theme != nil {
-		out = m.theme.Render(out, TokenFgPrimary, TokenBgSurface, false, false, false)
-	}
-	return out
+	b.WriteString(m.ruleW(w) + "\n")
+	b.WriteString(footerStr + "\n")
+	return b.String()
 }
 
 func (m Model) viewHelp() string {
@@ -2202,7 +2438,7 @@ func (m Model) viewHelp() string {
 		"",
 		"Global",
 		"  [s] New issue (direct create, or !one-liner for AI spec)",
-		"  [L] Event log history (recent messages also show in the log pane below the list)",
+		"  [L] Event log history (latest event also shows in the bottom ticker)",
 		"  [,] Settings (configure agent, mode, issue creation)",
 		"  [m] Toggle agent mode (batch/dangerous/interactive)",
 		"  [g] Toggle agent (agy/claude/codex/devin/opencode/gemini)",

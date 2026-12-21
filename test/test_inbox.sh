@@ -292,7 +292,7 @@ case "$(cat "$seen_dir/inbox-seen.json")" in *'"help_shown":true'*|*'"help_shown
 # --- 18. second launch starts in list mode after help was dismissed -----------
 out="$(LEAD_TEST_INBOX_KEYS='q' "$tmp/lead" 2>&1)" || fail "headless second launch failed"
 case "$out" in *"Inbox actions"*) fail "help unexpectedly shown on second launch: $out";; esac
-case "$out" in *"[?] Help"*"[q] Quit"*) ;; *) fail "list footer labels missing: $out";; esac
+case "$out" in *"[Enter] Open"*"[?] Help"*) ;; *) fail "list footer labels missing: $out";; esac
 
 # --- 18. organized help uses outcome-oriented Japanese labels ----------------
 out="$(LEAD_TEST_INBOX_KEYS='?' "$tmp/lead" 2>&1)" || fail "explicit help failed"

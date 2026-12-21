@@ -68,8 +68,8 @@ func TestPlainRenderNoSGRAndASCII(t *testing.T) {
 	if strings.Contains(got, "\x1b") {
 		t.Errorf("plain output contains escape: %q", got)
 	}
-	if !strings.Contains(got, "v") || !strings.Contains(got, "...") || strings.Contains(got, "▾") || strings.Contains(got, "…") {
-		t.Errorf("plain output not ASCII-replaced: %q", got)
+	if !strings.Contains(got, "v") || !strings.Contains(got, "~") || strings.Contains(got, "...") || strings.Contains(got, "▾") || strings.Contains(got, "…") {
+		t.Errorf("plain output not 1-cell ASCII-replaced: %q", got)
 	}
 }
 

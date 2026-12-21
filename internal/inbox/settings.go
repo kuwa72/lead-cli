@@ -6,6 +6,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
+	"github.com/muesli/termenv"
 )
 
 // Issue creation mode constants.
@@ -176,64 +178,79 @@ func (m Model) cycleSetting(direction int) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) viewSettings() string {
-	width := m.width
-	if width <= 0 {
-		width = 80
+	width := m.screenWidth()
+	th := m.theme
+	if th == nil {
+		th = NewTheme(ModeTerminal, termenv.ANSI, nil)
+	}
+	plain := th.Mode() == ModePlain || th.Profile() == termenv.Ascii
+
+	// lipgloss.Width(box) = contentW + padding(4) + border(2 * borderCharW).
+	borderGlyphW := runewidth.StringWidth("│")
+	if plain {
+		borderGlyphW = 1
 	}
 	boxWidth := 74
 	if width < boxWidth+4 {
-		boxWidth = width - 4
-		if boxWidth < 40 {
-			boxWidth = 40
+		boxWidth = max(40, width-4)
+	}
+	if boxWidth > width {
+		boxWidth = width
+	}
+	innerW := max(20, boxWidth-4-2*borderGlyphW)
+
+	titleStyle := th.styles.settingsTitle
+	labelStyle := th.styles.settingsLabel
+	descStyle := th.styles.settingsDesc
+	activeBadge := th.styles.badgeActive
+	inactiveBadge := th.styles.badgeInactive
+	cursorMark := "▸ "
+	titleText := "⚙ Lead Settings & Preferences"
+	if plain {
+		cursorMark = "> "
+		titleText = "* Lead Settings & Preferences"
+	}
+
+	writeWrapped := func(b *strings.Builder, prefix, text string, style lipgloss.Style) {
+		lines := wrapCells(text, max(10, innerW-cellWidth(prefix)))
+		for _, line := range lines {
+			b.WriteString(prefix)
+			b.WriteString(style.Render(line))
+			b.WriteString("\n")
 		}
 	}
 
-	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#58A6FF"))
-	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#E6EDF3"))
-	descStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#8B949E"))
-
-	activeBadge := lipgloss.NewStyle().
-		Bold(true).
-		Foreground(lipgloss.Color("#FFFFFF")).
-		Background(lipgloss.Color("#1F6FEB")).
-		Padding(0, 1)
-	inactiveBadge := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#8B949E")).
-		Background(lipgloss.Color("#21262D")).
-		Padding(0, 1)
-
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("⚙ Lead Settings & Preferences"))
+	writeWrapped(&b, "", titleText, titleStyle)
+	writeWrapped(&b, "", "Configure workflow defaults. Changes are saved automatically.", descStyle)
 	b.WriteString("\n")
-	b.WriteString(descStyle.Render("Configure workflow defaults. Changes are saved automatically."))
-	b.WriteString("\n\n")
 
 	// Setting 0: Issue Creation
-	cursor0 := "  "
+	c0 := "  "
 	if m.settingsCursor == 0 {
-		cursor0 = "▸ "
+		c0 = cursorMark
 	}
-	b.WriteString(labelStyle.Render(cursor0 + "1. Issue Creation Default [s]"))
+	b.WriteString(labelStyle.Render(truncTail(c0+"1. Issue Creation Default [s]", innerW)))
 	b.WriteString("\n   ")
 	if m.IssueCreation() == IssueCreationDirect {
 		b.WriteString(activeBadge.Render("Direct (0.5s)") + "  " + inactiveBadge.Render("AI Spec (LLM)"))
 	} else {
 		b.WriteString(inactiveBadge.Render("Direct (0.5s)") + "  " + activeBadge.Render("AI Spec (LLM)"))
 	}
-	b.WriteString("\n   ")
+	b.WriteString("\n")
 	if m.IssueCreation() == IssueCreationDirect {
-		b.WriteString(descStyle.Render("Enter: files GitHub issue immediately. Type !prefix for AI spec generation."))
+		writeWrapped(&b, "   ", "Enter: files GitHub issue immediately. Type !prefix for AI spec generation.", descStyle)
 	} else {
-		b.WriteString(descStyle.Render("Enter: generates spec via AI agent. Type !prefix for direct issue creation."))
+		writeWrapped(&b, "   ", "Enter: generates spec via AI agent. Type !prefix for direct issue creation.", descStyle)
 	}
-	b.WriteString("\n\n")
+	b.WriteString("\n")
 
 	// Setting 1: Coding Agent
-	cursor1 := "  "
+	c1 := "  "
 	if m.settingsCursor == 1 {
-		cursor1 = "▸ "
+		c1 = cursorMark
 	}
-	b.WriteString(labelStyle.Render(cursor1 + "2. Active Coding Agent"))
+	b.WriteString(labelStyle.Render(truncTail(c1+"2. Active Coding Agent", innerW)))
 	b.WriteString("\n   ")
 	var agentBadges []string
 	for _, ag := range availableAgents {
@@ -244,16 +261,16 @@ func (m Model) viewSettings() string {
 		}
 	}
 	b.WriteString(strings.Join(agentBadges, " "))
-	b.WriteString("\n   ")
-	b.WriteString(descStyle.Render("Agent used for implementing issues and generating specifications."))
-	b.WriteString("\n\n")
+	b.WriteString("\n")
+	writeWrapped(&b, "   ", "Agent used for implementing issues and generating specifications.", descStyle)
+	b.WriteString("\n")
 
 	// Setting 2: Agent Mode
-	cursor2 := "  "
+	c2 := "  "
 	if m.settingsCursor == 2 {
-		cursor2 = "▸ "
+		c2 = cursorMark
 	}
-	b.WriteString(labelStyle.Render(cursor2 + "3. Agent Dispatch Mode"))
+	b.WriteString(labelStyle.Render(truncTail(c2+"3. Agent Dispatch Mode", innerW)))
 	b.WriteString("\n   ")
 	var modeBadges []string
 	for _, md := range availableAgentModes {
@@ -264,55 +281,62 @@ func (m Model) viewSettings() string {
 		}
 	}
 	b.WriteString(strings.Join(modeBadges, " "))
-	b.WriteString("\n   ")
+	b.WriteString("\n")
 	switch m.AgentMode() {
 	case "batch":
-		b.WriteString(descStyle.Render("Auto-dispatches in background when issues are approved to ready."))
+		writeWrapped(&b, "   ", "Auto-dispatches in background when issues are approved to ready.", descStyle)
 	case "dangerous":
-		b.WriteString(descStyle.Render("Runs in autonomous mode without interactive confirmation."))
+		writeWrapped(&b, "   ", "Runs in autonomous mode without interactive confirmation.", descStyle)
 	default:
-		b.WriteString(descStyle.Render("Manual confirmation before dispatch."))
+		writeWrapped(&b, "   ", "Manual confirmation before dispatch.", descStyle)
 	}
-	b.WriteString("\n\n")
+	b.WriteString("\n")
 
 	// Setting 3: Notifications
-	cursor3 := "  "
+	c3 := "  "
 	if m.settingsCursor == 3 {
-		cursor3 = "▸ "
+		c3 = cursorMark
 	}
-	b.WriteString(labelStyle.Render(cursor3 + "4. Notifications"))
+	b.WriteString(labelStyle.Render(truncTail(c3+"4. Notifications", innerW)))
 	b.WriteString("\n   ")
 	if m.notifyOff {
 		b.WriteString(inactiveBadge.Render("On") + "  " + activeBadge.Render("Off"))
 	} else {
 		b.WriteString(activeBadge.Render("On") + "  " + inactiveBadge.Render("Off"))
 	}
-	b.WriteString("\n   ")
-	b.WriteString(descStyle.Render("Desktop/terminal notices for blocked agents and finished queues."))
-	b.WriteString("\n\n")
+	b.WriteString("\n")
+	writeWrapped(&b, "   ", "Desktop/terminal notices for blocked agents and finished queues.", descStyle)
+	b.WriteString("\n")
 
-	// Footer / Key bindings
-	footerStyle := descStyle
-	keyStyle := titleStyle
-	b.WriteString(footerStyle.Render("Navigation: ") +
-		keyStyle.Render("↑/k ↓/j") + footerStyle.Render(" Select item  ") +
-		keyStyle.Render("Enter/Space/←/→") + footerStyle.Render(" Toggle/Cycle  ") +
-		keyStyle.Render("Esc/q/,") + footerStyle.Render(" Back to list"))
+	// Footer / Key bindings (single line capped to innerW)
+	nav := "↑/k ↓/j Select  Enter/Space/←/→ Toggle  Esc/q/, Back"
+	if plain {
+		nav = "k/j Select  Enter/Space Toggle  Esc/q/, Back"
+	}
+	b.WriteString(descStyle.Render(truncTail(nav, innerW)))
 
 	content := b.String()
+	boxStyle := th.styles.settingsBox.Copy().Width(innerW + 4)
+	box := boxStyle.Render(content)
+	if plain {
+		box = asciiReplace(Sanitize(box))
+	}
 
-	box := lipgloss.NewStyle().
-		BorderStyle(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#30363D")).
-		Padding(1, 2).
-		Width(boxWidth).
-		Render(content)
-
-	return lipgloss.Place(
-		width,
-		m.height,
-		lipgloss.Center,
-		lipgloss.Center,
-		box,
-	)
+	var placeOpts []lipgloss.WhitespaceOption
+	if col := th.tokenColor(TokenBgCanvas); col != nil {
+		placeOpts = append(placeOpts, lipgloss.WithWhitespaceBackground(col))
+	}
+	height := m.height
+	if height <= 0 {
+		return box
+	}
+	out := lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box, placeOpts...)
+	if plain {
+		out = asciiReplace(Sanitize(out))
+	}
+	lines := strings.Split(out, "\n")
+	if len(lines) > height {
+		lines = lines[:height]
+	}
+	return strings.Join(lines, "\n")
 }

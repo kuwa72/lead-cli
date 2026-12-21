@@ -91,6 +91,21 @@ func (m Model) splitWidths(w int) (leftW, rightW int) {
 // assuming a one-line footer (the common case).
 func (m Model) bodyHeight() int { return m.bodyHeightFor(1) }
 
+func (m Model) fillLine(styled string, w int, bg Token) string {
+	if m.theme == nil {
+		return padRight(styled, w)
+	}
+	return m.theme.FillLine(styled, w, bg)
+}
+
+func (m Model) previewContentW(rightW int) int {
+	divW := cellWidth(m.borderChar(true))
+	if w := rightW - divW; w > 0 {
+		return w
+	}
+	return 0
+}
+
 func (m Model) ruleW(w int) string {
 	if w <= 0 {
 		w = 78
@@ -99,7 +114,14 @@ func (m Model) ruleW(w int) string {
 	if m.theme != nil && m.theme.Mode() == ModePlain {
 		char = "-"
 	}
-	line := strings.Repeat(char, w)
+	cw := runewidth.StringWidth(char)
+	if cw <= 0 {
+		cw = 1
+	}
+	line := strings.Repeat(char, w/cw)
+	if rem := w % cw; rem > 0 {
+		line += strings.Repeat(" ", rem)
+	}
 	if m.theme != nil && m.theme.Mode() != ModePlain && m.theme.Profile() != termenv.Ascii {
 		return m.theme.Render(line, TokenBorderMuted, TokenBgCanvas, false, false, false)
 	}
@@ -116,17 +138,22 @@ func truncTail(s string, w int) string {
 	if w <= 0 {
 		return ""
 	}
+	ell := "…"
+	ew := runewidth.StringWidth(ell)
+	if ew > w {
+		return "~"
+	}
 	var b strings.Builder
 	used := 0
 	for _, r := range s {
 		rw := runewidth.RuneWidth(r)
-		if used+rw > w-1 {
+		if used+rw > w-ew {
 			break
 		}
 		b.WriteRune(r)
 		used += rw
 	}
-	return b.String() + "…"
+	return b.String() + ell
 }
 
 // wrapCells breaks s into lines of at most w display cells without dropping
@@ -344,7 +371,7 @@ func (m Model) renderRow(r Row, c listColumns, leftW int, selected bool, now tim
 			return plain
 		}
 		if selected {
-			return m.theme.Accent(plain[:2], true) + m.theme.Selected(plain[2:])
+			return m.theme.AccentOnSelection(plain[:2], true) + m.theme.Selected(plain[2:])
 		}
 		return m.theme.SectionHeader(r.Section.Kind, plain, len(r.Section.Items) > 0)
 	}
@@ -413,7 +440,7 @@ func (m Model) renderRow(r Row, c listColumns, leftW int, selected bool, now tim
 	}
 	plain := padRight(b.String(), leftW)
 	if selected && m.theme != nil {
-		return m.theme.Accent(plain[:2], true) + m.theme.Selected(plain[2:])
+		return m.theme.AccentOnSelection(plain[:2], true) + m.theme.Selected(plain[2:])
 	}
 	if m.theme != nil && m.theme.Mode() != ModePlain && m.theme.Profile() != termenv.Ascii {
 		var sb strings.Builder
@@ -451,7 +478,7 @@ func (m Model) renderRow(r Row, c listColumns, leftW int, selected bool, now tim
 			}
 			sb.WriteString(m.theme.Render(" "+prCell, prTok, TokenBgCanvas, false, false, false))
 		}
-		return padRight(sb.String(), leftW)
+		return m.fillLine(sb.String(), leftW, TokenBgCanvas)
 	}
 	if m.theme != nil {
 		return m.theme.ListRow(plain, false)
@@ -512,7 +539,7 @@ const maxPreviewLogicalLines = 2000
 
 // previewPaneHeight is the body height the preview pane gets in split mode.
 func (m Model) previewPaneHeight() int {
-	return m.bodyHeightFor(strings.Count(m.footer(), "\n") + 1 + logPaneHeight)
+	return m.bodyHeightFor(strings.Count(m.footer(), "\n") + 1)
 }
 
 // previewTitleLines wraps the selected issue's title to w cells without ellipsis,
@@ -618,7 +645,7 @@ func (m Model) maxPreviewOffset() int {
 		return 0
 	}
 	_, rightW := m.splitWidths(m.screenWidth())
-	w := rightW - 1
+	w := m.previewContentW(rightW)
 	h := m.previewPaneHeight()
 	if w <= 0 || h <= 0 {
 		return 0
@@ -652,7 +679,7 @@ func (m Model) previewOverflows() bool {
 		return false
 	}
 	_, rightW := m.splitWidths(m.screenWidth())
-	w := rightW - 1
+	w := m.previewContentW(rightW)
 	h := m.previewPaneHeight()
 	if w <= 0 || h <= 0 {
 		return false
