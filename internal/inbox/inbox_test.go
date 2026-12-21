@@ -631,21 +631,21 @@ func TestKeyQ_Quits(t *testing.T) {
 
 func TestFooter_ContextDependentActions(t *testing.T) {
 	want := map[Kind]string{
-		KindNeedsReview: "[Enter] Open   [a] Approve   [t] Reply   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
-		KindBacklog:     "[Enter] Open   [a] Approve   [t] Reply   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
-		KindBlocked:     "[Enter] Open   [a] Override   [t] Reply   [p] Peek   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
-		KindMerged:      "[Enter] Open   [n] Report bug   [c] Mark seen   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
-		KindRunning:     "[Enter] Open   [d] Stop   [p] Peek   [o] Browser   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
+		KindNeedsReview: "[Enter] Open   [a] Approve   [t] Reply   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
+		KindBacklog:     "[Enter] Open   [a] Approve   [t] Reply   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
+		KindBlocked:     "[Enter] Open   [a] Override   [t] Reply   [p] Peek   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
+		KindMerged:      "[Enter] Open   [n] Report bug   [c] Mark seen   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
+		KindRunning:     "[Enter] Open   [d] Stop   [p] Peek   [o] Browser   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
 	}
 	for kind, expected := range want {
-		m := Model{sections: []Section{{Kind: kind, Items: []Item{{Number: 1, Kind: kind}}}}, width: 140, expanded: true}
+		m := Model{sections: []Section{{Kind: kind, Items: []Item{{Number: 1, Kind: kind}}}}, width: 160, expanded: true}
 		m.cursor = 1
 		if got := m.footer(); got != expected {
 			t.Errorf("footer(%v) = %q, want %q", kind, got, expected)
 		}
 	}
 	empty := Model{sections: []Section{{Kind: KindNeedsReview}}, width: 120}
-	if got, want := empty.footer(), "[s] New   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit"; got != want {
+	if got, want := empty.footer(), "[s] New   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit"; got != want {
 		t.Errorf("empty footer = %q, want %q", got, want)
 	}
 }
@@ -2183,10 +2183,16 @@ func TestKeyA_OnBlockedWithGuardrailLabelSetsOverrideGuardrailTrue(t *testing.T)
 
 func TestViewHelp_DescribesApproveForBlockedAndGuardrail(t *testing.T) {
 	_, _, m := newFixture(t)
+	m.width = 80
+	m.height = 24
 	m = press(t, m, "?")
-	v := m.View()
+	var all strings.Builder
+	all.WriteString(m.View())
+	m = press(t, m, "pgdown")
+	all.WriteString(m.View())
+	v := all.String()
 	if !strings.Contains(v, "blocked") || !strings.Contains(v, "guardrail") {
-		t.Errorf("help view should describe [a] for blocked/guardrail, got:\n%s", v)
+		t.Errorf("help view should describe [a] for blocked/guardrail across scrollable pages, got:\n%s", v)
 	}
 }
 

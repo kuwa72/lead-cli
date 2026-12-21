@@ -67,6 +67,9 @@ EOF
 chmod +x "$tmp/bin/gh" "$tmp/bin/agy"
 export PATH="$tmp/bin:$PATH"
 
+mkdir -p "$(dirname "$LEAD_STATE_FILE")"
+printf '{"help_shown":true}\n' > "$(dirname "$LEAD_STATE_FILE")/inbox-seen.json"
+
 CGO_ENABLED=0 go build -o "$tmp/lead" ./cmd/lead || fail "go build failed"
 
 cd "$repo"

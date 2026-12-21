@@ -37,6 +37,13 @@ type previewSnapshot struct {
 
 // applySnapshot updates the model's current detail fields from a snapshot.
 func (m *Model) applySnapshot(s previewSnapshot) {
+	newLines := countLogLines(s.agentLog)
+	if m.detail.Number != 0 && m.detail.Number == s.issue.Number && m.inspectorTab == inspectorTabLog && !m.logFollow {
+		if newLines > m.previewLogLines {
+			m.logNewSincePause += newLines - m.previewLogLines
+		}
+	}
+	m.previewLogLines = newLines
 	m.detail = s.issue
 	m.detailPrNum = s.prNumber
 	m.detailPrBody = s.prBody
@@ -295,6 +302,11 @@ func (m *Model) loadPreviewForCurrent() tea.Cmd {
 		return nil
 	}
 	it := *row.Item
+	if it.Number != m.selectedIssue {
+		m.logFollow = true
+		m.logNewSincePause = 0
+		m.previewLogLines = 0
+	}
 	m.selectedIssue = it.Number
 	m.previewReq++
 	req := m.previewReq
@@ -767,6 +779,12 @@ func (m Model) diffTabPreview(out []string, it *Item, h int) ([]string, bool) {
 }
 
 func (m Model) logTabPreview(out []string, it *Item, h int) ([]string, bool) {
+	if !m.logFollow {
+		out = append(out, m.pausedBannerText())
+		if len(out) >= h {
+			return out[:h], true
+		}
+	}
 	if m.detailAgentLog != "" || it.LogPath != "" || it.Kind == KindRunning {
 		return m.runningPreview(out, it, h)
 	}
