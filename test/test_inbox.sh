@@ -288,7 +288,8 @@ grep -q '42' "$seen_dir/inbox-seen.json" || fail "inbox-seen not updated: $(cat 
 rm -f "$seen_dir/inbox-seen.json"
 out="$(LEAD_TEST_INBOX_KEYS='q' "$tmp/lead" 2>&1)" || fail "headless first launch failed"
 case "$out" in *"Inbox actions"*) ;; *) fail "first-launch help missing: $out";; esac
-case "$out" in *"Press Esc, q, or any other key to go back"*) ;; *) fail "help return hint missing: $out";; esac
+case "$out" in *"[Esc/q/?] Close"*) ;; *) fail "help close hint missing: $out";; esac
+case "$out" in *"lines"*) ;; *) fail "help scroll position indicator missing: $out";; esac
 case "$(cat "$seen_dir/inbox-seen.json")" in *'"help_shown":true'*|*'"help_shown": true'*) ;; *) fail "help dismissal was not persisted: $(cat "$seen_dir/inbox-seen.json")";; esac
 
 # --- 18. second launch starts in list mode after help was dismissed -----------
@@ -296,9 +297,14 @@ out="$(LEAD_TEST_INBOX_KEYS='q' "$tmp/lead" 2>&1)" || fail "headless second laun
 case "$out" in *"Inbox actions"*) fail "help unexpectedly shown on second launch: $out";; esac
 case "$out" in *"[Enter] Open"*"[?] Help"*) ;; *) fail "list footer labels missing: $out";; esac
 
-# --- 18. organized help uses outcome-oriented labels -------------------------
-out="$(LEAD_TEST_INBOX_KEYS='?' "$tmp/lead" 2>&1)" || fail "explicit help failed"
-for label in "Issue actions" "Peek agent log" "Mark as seen" "Global" "Move" "Enter/space" "[Tab]" "[z]" "[p] Peek" "[s] New issue" "[n] Report bug" "[c] Mark as seen" "[?] Toggle this help"; do
+# --- 18. organized scrollable help generated from actionRegistry -------------
+out1="$(LEAD_TEST_INBOX_KEYS='?' "$tmp/lead" 2>&1)" || fail "explicit help page 1 failed"
+out2="$(LEAD_TEST_INBOX_KEYS='?,pgdown' "$tmp/lead" 2>&1)" || fail "explicit help page 2 failed"
+out3="$(LEAD_TEST_INBOX_KEYS='?,pgdown,pgdown' "$tmp/lead" 2>&1)" || fail "explicit help page 3 failed"
+out="$out1
+$out2
+$out3"
+for label in "Move" "[Tab]" "[z]" "Issue actions" "[p]" "[c]" "[n]" "Global" "[s]" "[/]" "[:]" "[?]" "Log Follow"; do
   case "$out" in *"$label"*) ;; *) fail "help missing $label: $out";; esac
 done
 

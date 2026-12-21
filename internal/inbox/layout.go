@@ -379,11 +379,13 @@ func (m Model) renderRow(r Row, c listColumns, leftW int, selected bool, now tim
 	if r.IsHeader() {
 		s := r.Section
 		mark := "▾"
-		if s.Collapsed && !m.expanded {
+		if s.Collapsed && !m.expanded && !m.hasFilterQuery() {
 			mark = "▸"
 		}
 		count := fmt.Sprintf("(%d)", len(s.Items))
-		if s.Truncated {
+		if m.hasFilterQuery() {
+			count = fmt.Sprintf("(%d/%d)", m.sectionMatchCount(s), len(s.Items))
+		} else if s.Truncated {
 			count = fmt.Sprintf("(%d+)", len(s.Items))
 		}
 		b.WriteString(mark + " " + s.Kind.Title() + " " + count)
@@ -593,7 +595,7 @@ func (m Model) previewWrappedBody(w, bodyH int) ([]string, bool) {
 
 	isLiveLog := m.inspectorTab == inspectorTabLog && (m.detailAgentLog != "" || row.Item.LogPath != "" || row.Item.Kind == KindRunning)
 
-	if isLiveLog && m.previewOffset == 0 && m.detailAgentLog != "" {
+	if isLiveLog && m.logFollow && m.previewOffset == 0 && m.detailAgentLog != "" {
 		return m.liveLogWrappedBody(row.Item, w, bodyH)
 	}
 
@@ -733,6 +735,10 @@ func (m Model) previewHeader() string {
 	}
 	tabs[idx] = "[" + tabs[idx] + "]"
 	header += "  " + strings.Join(tabs[:], " ")
+	if m.inspectorTab == inspectorTabLog {
+		badge, _ := m.followBadge()
+		header += "  " + badge
+	}
 	return header
 }
 
@@ -757,6 +763,12 @@ func (m Model) fitPreviewHeader(w int) string {
 	}
 	tabs[idx] = "[" + tabs[idx] + "]"
 	tabsStr := strings.Join(tabs[:], " ")
+	if m.inspectorTab == inspectorTabLog {
+		badge, _ := m.followBadge()
+		if cellWidth(tabsStr)+1+cellWidth(badge) <= w {
+			tabsStr += " " + badge
+		}
+	}
 
 	prefix := ""
 	if m.inspectorFocus {
@@ -831,7 +843,7 @@ func (m Model) previewLines(w, h int) []string {
 	}
 
 	allVisual, overflows := m.previewWrappedBody(w, bodyH)
-	if !overflows && m.previewOffset == 0 {
+	if !overflows && m.previewOffset == 0 && !(m.inspectorTab == inspectorTabLog && !m.logFollow) {
 		lines = append(lines, allVisual...)
 		for len(lines) < h {
 			lines = append(lines, "")
@@ -839,8 +851,8 @@ func (m Model) previewLines(w, h int) []string {
 		return lines[:h]
 	}
 
-	// When previewOffset > 0 on a live log, use the full wrapped visual lines so the user can scroll freely.
-	if m.previewOffset > 0 {
+	// When previewOffset > 0 (or paused on 3:Log), use the full wrapped visual lines so the user can scroll freely.
+	if m.previewOffset > 0 || (m.inspectorTab == inspectorTabLog && !m.logFollow) {
 		content, _ := m.previewContent(maxPreviewLogicalLines)
 		allVisual = nil
 		for _, l := range content {
