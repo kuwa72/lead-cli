@@ -597,7 +597,7 @@ var actionRegistry = []actionDef{
 		Contexts:       []actionContext{ctxMerged},
 		Tier:           1,
 		FooterPriority: 30,
-		Help:           "Mark merged issue as seen (merged issues only)",
+		Help:           "Mark merged issue as seen (5s :undo toast)",
 		CanRun: func(m Model) bool {
 			it := m.currentItem()
 			return it != nil && it.Kind == KindMerged && m.opts.Seen != nil
@@ -607,6 +607,39 @@ var actionRegistry = []actionDef{
 				return m.markItemSeen(*it)
 			}
 			return nil
+		},
+	},
+	{
+		ID:             "issue.mark_all_seen",
+		Key:            "C",
+		FooterLabel:    "Mark all seen",
+		Label:          "Mark all Merged as read",
+		Group:          groupIssue,
+		Contexts:       []actionContext{ctxMerged},
+		Tier:           2,
+		FooterPriority: 32,
+		Help:           "Mark all visible unread Merged issues as read ([y/N] confirm, 5s :undo)",
+		CanRun: func(m Model) bool {
+			return !m.inspectorFocus && m.opts.Seen != nil && len(m.visibleUnreadMergedNumbers()) > 0
+		},
+		Run: func(m *Model) tea.Cmd {
+			_, cmd := m.confirmMarkAllMergedSeen()
+			return cmd
+		},
+	},
+	{
+		ID:       "issue.undo_seen",
+		Key:      ":undo",
+		Label:    "Undo mark as read",
+		Group:    groupIssue,
+		Contexts: []actionContext{ctxMerged},
+		Tier:     1,
+		Help:     "Restore the last read/bulk-read merged issue(s) to unread (5s window)",
+		CanRun: func(m Model) bool {
+			return m.canUndoSeen()
+		},
+		Run: func(m *Model) tea.Cmd {
+			return m.undoMarkSeen()
 		},
 	},
 	{

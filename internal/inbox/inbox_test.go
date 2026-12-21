@@ -634,7 +634,7 @@ func TestFooter_ContextDependentActions(t *testing.T) {
 		KindNeedsReview: "[Enter] Open   [a] Approve   [t] Reply   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
 		KindBacklog:     "[Enter] Open   [a] Approve   [t] Reply   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
 		KindBlocked:     "[Enter] Open   [a] Override   [t] Reply   [p] Peek   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
-		KindMerged:      "[Enter] Open   [n] Report bug   [c] Mark seen   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
+		KindMerged:      "[Enter] Open   [n] Report bug   [c] Mark seen   [C] Mark all seen   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help",
 		KindRunning:     "[Enter] Open   [d] Stop   [p] Peek   [o] Browser   [/] Filter   [:] Palette   [m] Mode: batch   [g] Agent: agy   [,] Settings   [?] Help   [q] Quit",
 	}
 	for kind, expected := range want {
@@ -826,8 +826,8 @@ func TestKeyC_ConfirmsMergedAndRefreshes(t *testing.T) {
 	if !strings.Contains(v, "Merged (0)") {
 		t.Errorf("merged section should be empty after confirm, got:\n%s", v)
 	}
-	if !strings.Contains(v, "Marked #42 as seen") {
-		t.Errorf("status should report #42 confirmed, got:\n%s", v)
+	if !strings.Contains(v, "Confirmed #42 as read") || !strings.Contains(v, ":undo") {
+		t.Errorf("status should report #42 confirmed with :undo hint, got:\n%s", v)
 	}
 }
 

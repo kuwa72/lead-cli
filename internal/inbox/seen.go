@@ -38,6 +38,24 @@ func (s *SeenState) Confirm(number int) {
 	sort.Ints(s.Confirmed)
 }
 
+// Unconfirm removes the given issue numbers from the confirmed list.
+func (s *SeenState) Unconfirm(numbers ...int) {
+	if len(numbers) == 0 || len(s.Confirmed) == 0 {
+		return
+	}
+	remove := make(map[int]bool, len(numbers))
+	for _, n := range numbers {
+		remove[n] = true
+	}
+	filtered := make([]int, 0, len(s.Confirmed))
+	for _, n := range s.Confirmed {
+		if !remove[n] {
+			filtered = append(filtered, n)
+		}
+	}
+	s.Confirmed = filtered
+}
+
 // ConfirmedSet returns a map for O(1) lookups.
 func (s *SeenState) ConfirmedSet() map[int]bool {
 	m := make(map[int]bool, len(s.Confirmed))
@@ -127,11 +145,44 @@ func (s *SeenStore) Save(st *SeenState) error {
 // Confirm loads the state, marks the issue as confirmed, updates
 // LastSeenAt, and persists. Failures are returned, not swallowed.
 func (s *SeenStore) Confirm(number int) error {
+	_, err := s.ConfirmBatch([]int{number})
+	return err
+}
+
+// ConfirmBatch loads the state, marks all given issue numbers as confirmed,
+// persists atomically, and returns the subset that transitioned from unread
+// to confirmed (so callers can undo only those entries).
+func (s *SeenStore) ConfirmBatch(numbers []int) ([]int, error) {
+	st, err := s.Load()
+	if err != nil {
+		return nil, err
+	}
+	var newly []int
+	seen := make(map[int]bool, len(numbers))
+	for _, n := range numbers {
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		if !st.IsConfirmed(n) {
+			st.Confirm(n)
+			newly = append(newly, n)
+		}
+	}
+	if err := s.Save(st); err != nil {
+		return nil, err
+	}
+	return newly, nil
+}
+
+// Unconfirm loads the state, removes the given issue numbers from Confirmed,
+// and persists atomically.
+func (s *SeenStore) Unconfirm(numbers ...int) error {
 	st, err := s.Load()
 	if err != nil {
 		return err
 	}
-	st.Confirm(number)
+	st.Unconfirm(numbers...)
 	return s.Save(st)
 }
 
