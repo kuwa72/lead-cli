@@ -87,7 +87,7 @@ EOF
 cat > "$tmp/state/inbox-seen.json" <<'EOF'
 {"help_shown":true}
 EOF
-HERDR_ENV=1 PAGER=less LEAD_TEST_INBOX_KEYS='j,j,j,p,q' "$tmp/lead" >/dev/null 2>&1 \
+HERDR_ENV=1 PAGER=less LEAD_TEST_INBOX_KEYS='p,q' "$tmp/lead" >/dev/null 2>&1 \
   || fail "headless p failed"
 grep -qxF '</logs/issue-9.log>' "$PAGER_LOG" \
   || fail "p did not open the log via pager: $(cat "$PAGER_LOG")"

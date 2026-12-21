@@ -96,8 +96,11 @@ func (m Model) diskSnapshot(number int) (PreviewCacheEntry, bool) {
 
 // issueChanged reports whether a freshly fetched issue differs from the loaded preview.
 func (m Model) issueChanged(fresh ports.Issue) bool {
-	if m.detail.Number == 0 {
+	if m.detail.Number == 0 || m.detail.Number != fresh.Number || m.previewLoading || m.previewErr != nil {
 		return false
+	}
+	if !m.detail.UpdatedAt.IsZero() && !fresh.UpdatedAt.IsZero() && !m.detail.UpdatedAt.Equal(fresh.UpdatedAt) {
+		return true
 	}
 	if strings.TrimSpace(m.detail.State) != strings.TrimSpace(fresh.State) {
 		return true
@@ -371,7 +374,7 @@ func (m *Model) restoreSelection(old Row) {
 		}
 	}
 
-	// Not found: fall back to the next item in the same section, then previous, then header.
+	// Not found: fall back to the next item in the same section, then previous.
 	oldSectionIdx := -1
 	for i, s := range m.sections {
 		if s.Kind == oldKind {
@@ -406,7 +409,14 @@ func (m *Model) restoreSelection(old Row) {
 		}
 	}
 
-	// Fallback to the section header.
+	// Fallback to the first real item in WIP priority order (Blocked -> Needs review -> Running -> Ready -> Merged -> Backlog).
+	if m.hasAnyItems() {
+		m.focusFirstItem()
+		if cur, ok := m.current(); ok && cur.Item != nil {
+			return
+		}
+	}
+	// Fallback to the section header when no visible items remain.
 	for i, r := range rows {
 		if r.IsHeader() && r.Section.Kind == oldKind {
 			m.cursor = i
@@ -457,26 +467,72 @@ func extractBlockedReason(body string) string {
 	return strings.TrimSpace(body[start:end])
 }
 
+// stripBlockedReasonSection removes any Blocked reason heading and its body
+// up to the next markdown heading so Overview renders it exactly once.
+func stripBlockedReasonSection(body string) string {
+	if body == "" {
+		return ""
+	}
+	nextHeadingRe := regexp.MustCompile(`(?m)^#{1,6}\s`)
+	for {
+		loc := blockedReasonHeading.FindStringIndex(body)
+		if loc == nil {
+			break
+		}
+		afterStart := loc[1]
+		end := len(body)
+		if nh := nextHeadingRe.FindStringIndex(body[afterStart:]); nh != nil {
+			end = afterStart + nh[0]
+		}
+		body = strings.TrimRight(body[:loc[0]], " \t\r\n") + "\n\n" + strings.TrimLeft(body[end:], "\r\n")
+	}
+	return strings.TrimSpace(body)
+}
+
 // previewContent returns the section-specific preview lines and whether more content exists.
 func (m Model) previewContent(h int) ([]string, bool) {
 	row, ok := m.current()
-	if !ok || row.IsHeader() || h <= 0 {
+	if !ok || row.Item == nil || h <= 0 {
 		return nil, false
 	}
 	out := []string{}
+	if m.conflictIssue != 0 && m.conflictIssue == row.Item.Number {
+		out = append(out, "! Conflict: Issue updated remotely — press [R] to reload")
+		if len(out) >= h {
+			return out[:h], true
+		}
+	}
 	switch m.inspectorTab {
 	case inspectorTabDiff:
 		return m.diffTabPreview(out, row.Item, h)
 	case inspectorTabLog:
 		return m.logTabPreview(out, row.Item, h)
 	}
+	// Hero layer: single consolidated Blocked reason + next-action hint for blocked items.
+	kind := row.Item.Kind
+	if kind == KindBlocked && strings.TrimSpace(m.detail.BlockedReason) != "" {
+		out = append(out, "! Blocked reason")
+		reasonLines, more := appendSourceBody(out, m.detail.BlockedReason, "Issue", h-len(out))
+		out = reasonLines
+		if more || len(out) >= h {
+			return out[:min(len(out), h)], true
+		}
+		nextAction := "Next: [a] Override/merge (confirm)  [t] Reply  [p] Log"
+		if m.isGuardrailBlocked(*row.Item) {
+			nextAction = "Next: [a] Override guardrail (Tier 3 confirm)  [t] Reply  [p] Log"
+		}
+		out = append(out, nextAction)
+		if len(out) >= h {
+			return out[:h], true
+		}
+	}
+	// Support layer: evidence, scale, review, failure, activity.
 	if ev := m.evidenceSummaryLines(row.Item); len(ev) > 0 {
 		out = append(out, ev...)
 		if len(out) >= h {
 			return out[:h], true
 		}
 	}
-	kind := row.Item.Kind
 	more := false
 	switch kind {
 	case KindNeedsReview:
@@ -486,9 +542,9 @@ func (m Model) previewContent(h int) ([]string, bool) {
 	case KindMerged:
 		out, more = m.mergedPreview(out, row.Item, h)
 	case KindRunning:
-		out, more = m.runningPreview(out, row.Item, h)
+		out, more = m.runningPreviewOverview(out, row.Item, h)
 	default:
-		out, more = appendSourceBody(out, m.detail.Body, "Issue", h-len(out))
+		out, more = appendSourceBody(out, stripBlockedReasonSection(m.detail.Body), "Issue", h-len(out))
 	}
 	return out, more
 }
@@ -552,8 +608,10 @@ func (m Model) evidenceSummaryLines(it *Item) []string {
 		if errText == "" && hasLog {
 			errText = strings.TrimSpace(logSummary.LastError)
 		}
-		if errText == "" {
-			errText = strings.TrimSpace(m.detail.BlockedReason)
+		// Avoid duplicating the consolidated Blocked reason block rendered in Hero.
+		blockedReason := strings.TrimSpace(m.detail.BlockedReason)
+		if it.Kind == KindBlocked && blockedReason != "" && errText == blockedReason {
+			errText = ""
 		}
 		if errText != "" {
 			outcome := ledger.OutcomeRetry
@@ -563,7 +621,7 @@ func (m Model) evidenceSummaryLines(it *Item) []string {
 			reason := ledger.ClassifyFailure(outcome, errText)
 			failureLine = fmt.Sprintf("Failure [%s]: %s", reason, truncateSummaryLine(Sanitize(errText), 120))
 		}
-		if hasLog && (logSummary.ToolCalls > 0 || logSummary.LastTool != "" || logSummary.LastStep != "" || logSummary.InputTokens > 0 || logSummary.OutputTokens > 0 || logSummary.CostUSD > 0) {
+		if hasLog && (logSummary.ToolCalls > 0 || logSummary.LastTool != "" || logSummary.InputTokens > 0 || logSummary.OutputTokens > 0 || logSummary.CostUSD > 0) {
 			var actParts []string
 			if logSummary.ToolCalls > 0 {
 				actParts = append(actParts, fmt.Sprintf("tools=%d", logSummary.ToolCalls))
@@ -778,9 +836,34 @@ func parseDiffStats(diff string) ([]diffFileStat, []string) {
 	return stats, cleanedLines
 }
 
+func appendLatestComments(out []string, comments []ports.Comment, budget, limit int) ([]string, bool) {
+	if budget <= 0 || len(comments) == 0 || limit <= 0 {
+		return out, false
+	}
+	start := len(comments) - limit
+	if start < 0 {
+		start = 0
+	}
+	out = append(out, "Latest comments")
+	budget--
+	for i := len(comments) - 1; i >= start; i-- {
+		if budget <= 0 {
+			return out, true
+		}
+		c := comments[i]
+		prefix := "Comment"
+		if c.Author != "" {
+			prefix = "@" + Sanitize(c.Author)
+		}
+		out = append(out, prefix+": "+truncateSummaryLine(Sanitize(c.Body), 100))
+		budget--
+	}
+	return out, false
+}
+
 func (m Model) reviewPreview(out []string, it *Item, h int) ([]string, bool) {
 	if m.detailPrNum > 0 && m.detailPrDiff != "" {
-		stats, diffLines := parseDiffStats(m.detailPrDiff)
+		stats, _ := parseDiffStats(m.detailPrDiff)
 		if len(stats) > 0 {
 			out = append(out, fmt.Sprintf("Changed files (%d):", len(stats)))
 			for _, st := range stats {
@@ -790,76 +873,90 @@ func (m Model) reviewPreview(out []string, it *Item, h int) ([]string, bool) {
 				out = append(out, fmt.Sprintf("  • %s (+%d, -%d)", st.name, st.additions, st.deletions))
 			}
 		}
-		if len(diffLines) > 0 {
-			if len(out) < h {
-				out = append(out, fmt.Sprintf("PR Diff (#%d):", m.detailPrNum))
-			}
-			for _, dl := range diffLines {
-				if len(out) >= h {
-					return out, true
-				}
-				out = append(out, dl)
-			}
+		if len(out) < h {
+			out = append(out, fmt.Sprintf("PR #%d — [2] Diff to inspect full diff", m.detailPrNum))
 		}
 		if len(out) >= h {
 			return out, true
 		}
-		if m.detail.Body != "" {
-			rem := h - len(out)
-			lines, more := appendSourceBody(out, m.detail.Body, "Issue", rem)
-			return lines, more
-		}
-		return out, false
 	} else if m.detailPrNum > 0 && m.detailPrDiffErr {
 		out = append(out, fmt.Sprintf("PR diff unavailable (#%d)", m.detailPrNum))
-		rem := h - len(out)
-		if rem > 0 && m.detail.Body != "" {
-			lines, more := appendSourceBody(out, m.detail.Body, "Issue", rem)
-			return lines, more
+		if len(out) >= h {
+			return out, true
 		}
-		return out, false
 	}
-	return appendSourceBody(out, m.detail.Body, "Issue", h)
+	var more bool
+	if m.detail.Body != "" {
+		out, more = appendSourceBody(out, stripBlockedReasonSection(m.detail.Body), "Issue", h-len(out))
+		if more {
+			return out, true
+		}
+	}
+	return appendLatestComments(out, m.detailComments, h-len(out), 2)
 }
 
 func (m Model) blockedPreview(out []string, it *Item, h int) ([]string, bool) {
-	if m.detail.BlockedReason != "" {
-		out = append(out, "Blocked reason · Issue")
-		lines, more := appendSourceBody(out, m.detail.BlockedReason, "Issue", h-len(out))
-		out = lines
-		if more {
-			return out, true
+	if strings.TrimSpace(m.detail.BlockedReason) == "" {
+		if len(m.detailComments) > 0 {
+			out, more := appendLatestComments(out, m.detailComments, h-len(out), 2)
+			if more {
+				return out, true
+			}
+			if remaining := h - len(out); remaining > 0 {
+				meta := runningMetaLine(it, m.detailPrNum, m.detailPrErr, m.now())
+				if meta != "" {
+					out = append(out, meta)
+				}
+			}
+			if remaining := h - len(out); remaining > 0 {
+				return appendSourceBody(out, stripBlockedReasonSection(m.detail.Body), "Issue", remaining)
+			}
+			return out, false
+		} else if m.detailCommentsErr {
+			out = append(out, "Comments unavailable")
+		} else {
+			out = append(out, "No comments")
 		}
-	} else if len(m.detailComments) > 0 {
-		latest := m.detailComments[len(m.detailComments)-1]
-		out = append(out, "Latest comment · Comment")
-		body := latest.Body
-		if latest.Author != "" {
-			body = fmt.Sprintf("@%s: %s", latest.Author, body)
-		}
-		lines, more := appendSourceBody(out, body, "Comment", h-len(out))
-		out = lines
-		if more {
-			return out, true
-		}
-	} else if m.detailCommentsErr {
-		out = append(out, "Comments unavailable")
-	} else {
-		out = append(out, "No comments")
 	}
-	remaining := h - len(out)
-	if remaining > 0 {
+	if remaining := h - len(out); remaining > 0 {
 		meta := runningMetaLine(it, m.detailPrNum, m.detailPrErr, m.now())
 		if meta != "" {
 			out = append(out, meta)
 		}
 	}
-	// Always show the issue body for blocked items so the original description is visible.
 	if remaining := h - len(out); remaining > 0 {
-		lines, more := appendSourceBody(out, m.detail.Body, "Issue", remaining)
-		return lines, more
+		var more bool
+		out, more = appendSourceBody(out, stripBlockedReasonSection(m.detail.Body), "Issue", remaining)
+		if more {
+			return out, true
+		}
+	}
+	if strings.TrimSpace(m.detail.BlockedReason) != "" && h-len(out) > 0 {
+		return appendLatestComments(out, m.detailComments, h-len(out), 2)
 	}
 	return out, false
+}
+
+func (m Model) runningPreviewOverview(out []string, it *Item, h int) ([]string, bool) {
+	meta := runningMetaLine(it, m.detailPrNum, m.detailPrErr, m.now())
+	if meta != "" {
+		out = append(out, meta)
+		if len(out) >= h {
+			return out, true
+		}
+	}
+	out = append(out, "Next: [3] Log to inspect live output  [d] Stop (confirm)")
+	if len(out) >= h {
+		return out, true
+	}
+	if m.detail.Body != "" {
+		var more bool
+		out, more = appendSourceBody(out, stripBlockedReasonSection(m.detail.Body), "Issue", h-len(out))
+		if more {
+			return out, true
+		}
+	}
+	return appendLatestComments(out, m.detailComments, h-len(out), 2)
 }
 
 func (m Model) mergedPreview(out []string, it *Item, h int) ([]string, bool) {
@@ -1012,6 +1109,9 @@ func (m Model) detailContent() string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "#%d %s  [%s]\n\n", m.detail.Number, m.detail.Title, m.detail.State)
+	if m.conflictIssue != 0 && m.conflictIssue == m.detail.Number {
+		b.WriteString("! Conflict: Issue updated remotely — press [R] to reload\n\n")
+	}
 	if it := m.currentItem(); it != nil {
 		if ev := m.evidenceSummaryLines(it); len(ev) > 0 {
 			b.WriteString(strings.Join(ev, "\n"))

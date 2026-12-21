@@ -111,27 +111,28 @@ CGO_ENABLED=0 go build -o "$tmp/lead" ./cmd/lead || fail "go build failed"
 
 cd "$repo"
 
-# 1. Start inbox in split preview mode. Navigate to trigger preview load.
+# 1. Start inbox in split preview mode. Overview shows changed files summary; tab 2:Diff shows full diff.
 out="$(LEAD_TEST_INBOX_WIDTH=130 LEAD_TEST_INBOX_HEIGHT=30 LEAD_TEST_INBOX_KEYS=j,k,q "$tmp/lead" 2>&1)" || fail "lead exited non-zero: $out"
 printf '%s\n' "$out" > "$tmp/screen.log"
 
 case "$out" in
   *"Changed files"*) ;;
-  *) fail "preview did not contain 'Changed files': $out" ;;
+  *) fail "overview did not contain 'Changed files': $out" ;;
 esac
 
 case "$out" in
   *"pkg/service.go"*) ;;
-  *) fail "preview did not contain changed file name 'pkg/service.go': $out" ;;
+  *) fail "overview did not contain changed file name 'pkg/service.go': $out" ;;
 esac
 
-case "$out" in
+out_diff="$(LEAD_TEST_INBOX_WIDTH=130 LEAD_TEST_INBOX_HEIGHT=30 LEAD_TEST_INBOX_KEYS=j,k,2,q "$tmp/lead" 2>&1)" || fail "lead diff tab exited non-zero: $out_diff"
+case "$out_diff" in
   *"+	// added service logic"*) ;;
-  *) fail "preview did not contain diff addition line: $out" ;;
+  *) fail "2:Diff tab did not contain diff addition line: $out_diff" ;;
 esac
 
 # 2. Enter full details mode (enter) and verify diff appears
-out_detail="$(LEAD_TEST_INBOX_WIDTH=130 LEAD_TEST_INBOX_HEIGHT=30 LEAD_TEST_INBOX_KEYS=enter,q "$tmp/lead" 2>&1)" || fail "lead detail exited non-zero: $out_detail"
+out_detail="$(LEAD_TEST_INBOX_WIDTH=130 LEAD_TEST_INBOX_HEIGHT=30 LEAD_TEST_INBOX_KEYS=enter "$tmp/lead" 2>&1)" || fail "lead detail exited non-zero: $out_detail"
 
 case "$out_detail" in
   *"Changed files"*) ;;

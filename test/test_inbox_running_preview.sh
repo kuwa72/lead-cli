@@ -131,28 +131,28 @@ CGO_ENABLED=0 go build -o "$tmp/lead" ./cmd/lead || fail "go build failed"
 
 cd "$repo"
 
-# 1. Start inbox headless: Running is expanded by default and focuses #143; k,j reloads preview, then quit
-out="$(LEAD_TEST_INBOX_WIDTH=130 LEAD_TEST_INBOX_HEIGHT=30 LEAD_TEST_INBOX_KEYS=k,j,q "$tmp/lead" 2>&1)" || fail "lead exited non-zero: $out"
+# 1. Start inbox headless: Running is expanded by default and focuses #143; tab 3:Log shows Agent Live Output, then quit
+out="$(LEAD_TEST_INBOX_WIDTH=130 LEAD_TEST_INBOX_HEIGHT=30 LEAD_TEST_INBOX_KEYS=k,j,3,q "$tmp/lead" 2>&1)" || fail "lead exited non-zero: $out"
 printf '%s\n' "$out" > "$tmp/screen.log"
 
 case "$out" in
   *"Agent Live Output"*) ;;
-  *) fail "preview did not contain 'Agent Live Output': $out" ;;
+  *) fail "3:Log tab did not contain 'Agent Live Output': $out" ;;
 esac
 
 case "$out" in
   *"Step 2: running TDD tests"*) ;;
-  *) fail "preview did not contain expected log lines: $out" ;;
+  *) fail "3:Log tab did not contain expected log lines: $out" ;;
 esac
 
 case "$out" in
   *"Agent: agy"*) ;;
-  *) fail "preview did not contain 'Agent: agy': $out" ;;
+  *) fail "3:Log tab did not contain 'Agent: agy': $out" ;;
 esac
 
 case "$out" in
   *"Active:"*" ago"*) ;;
-  *) fail "preview did not contain last-activity (Active: ... ago): $out" ;;
+  *) fail "3:Log tab did not contain last-activity (Active: ... ago): $out" ;;
 esac
 
 # 1b. #144 has no log file: last-activity must fall back to started_at

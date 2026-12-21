@@ -83,12 +83,14 @@ func TestLayout_ResizePreservesSelection(t *testing.T) {
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "second body", State: "OPEN"}
 	m.width = 120
 	m.height = 30
-	m = press(t, m, "j") // move to #8
+	m.cursor = m.rowIndex(KindNeedsReview, 8)
+	m, _ = Drain(m, m.loadPreviewForCurrent())
+	wantCursor := m.cursor
 	// shrink to too-small then restore
 	m = resizeWindow(t, m, 79, 24)
 	m = resizeWindow(t, m, 120, 30)
-	if m.cursor != 2 { // header(0) #7(1) #8(2) in default fixture
-		t.Fatalf("cursor should be restored to #8, got %d", m.cursor)
+	if m.cursor != wantCursor {
+		t.Fatalf("cursor should be restored to #8 (%d), got %d", wantCursor, m.cursor)
 	}
 	found := false
 	for _, line := range strings.Split(m.View(), "\n") {
@@ -167,10 +169,15 @@ func TestLayout_StickySectionHeader(t *testing.T) {
 	m := newSizedFixture(t, 120, 24)
 	now := m.opts.Now()
 	// fill review section past body height
-	for i := 100; i < 120; i++ {
-		m.sections[0].Items = append(m.sections[0].Items, Item{Number: i, Title: fmt.Sprintf("issue %d", i), UpdatedAt: now.Add(-time.Duration(i) * time.Minute)})
+	for i := range m.sections {
+		if m.sections[i].Kind == KindNeedsReview {
+			for n := 100; n < 120; n++ {
+				m.sections[i].Items = append(m.sections[i].Items, Item{Number: n, Title: fmt.Sprintf("issue %d", n), Kind: KindNeedsReview, UpdatedAt: now.Add(-time.Duration(n) * time.Minute)})
+			}
+			break
+		}
 	}
-	m.cursor = len(m.visible()) - 1
+	m.cursor = m.rowIndex(KindNeedsReview, 119)
 	m.scrollToCursor()
 	v := m.View()
 	// The first body line should be a sticky copy of the review header.

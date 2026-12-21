@@ -109,6 +109,7 @@ const (
 	modeList mode = iota
 	modeDetail
 	modeInput
+	modeConfirm
 	modeHelp
 	modeSettings
 	modeLog
@@ -126,6 +127,7 @@ type inputState struct {
 	cursor       int
 	submit       func(text string) tea.Cmd
 	targetNumber int    // issue number being acted on, 0 for actions without a target (s)
+	targetTitle  string // issue title for confirmation modals (reject)
 	action       string // "send" or "reject"; drives the input footer
 }
 
@@ -155,11 +157,14 @@ type Model struct {
 	detailPrDiffErr     bool
 	previewOffset     int
 	inspectorFocus    bool
+	detailReturnFocus bool
 	inspectorTab      int
 	splitOffset       int
 	draggingSplit     bool
 	previewSnapshot   previewSnapshot
 	input             inputState
+	confirm           confirmState
+	conflictIssue     int
 	status            string
 	loadErr           error
 	loading           bool
@@ -553,19 +558,28 @@ func (m Model) cachedSubIssues(ctx context.Context) func(parent int) (ports.SubI
 	}
 }
 
-// Row is one selectable line in the inbox: either a section header or an issue.
+// Row is one selectable line in the inbox: a section header, an issue, or a
+// compressed empty-sections summary row.
 type Row struct {
-	Section *Section
-	Item    *Item
+	Section    *Section
+	Item       *Item
+	EmptyKinds []Kind
 }
 
-func (r Row) IsHeader() bool { return r.Item == nil }
+func (r Row) IsHeader() bool       { return r.Item == nil && len(r.EmptyKinds) == 0 }
+func (r Row) IsEmptySummary() bool { return len(r.EmptyKinds) > 0 }
 
 // visible flattens the rows the cursor can reach.
 func (m Model) visible() []Row {
 	var out []Row
+	var emptyKinds []Kind
+	compact := m.compactEmptySections()
 	for i := range m.sections {
 		s := &m.sections[i]
+		if compact && len(s.Items) == 0 {
+			emptyKinds = append(emptyKinds, s.Kind)
+			continue
+		}
 		out = append(out, Row{Section: s})
 		if s.Collapsed && !m.expanded {
 			continue
@@ -573,6 +587,9 @@ func (m Model) visible() []Row {
 		for j := range s.Items {
 			out = append(out, Row{Section: s, Item: &s.Items[j]})
 		}
+	}
+	if len(emptyKinds) > 0 {
+		out = append(out, Row{EmptyKinds: emptyKinds})
 	}
 	return out
 }
@@ -599,13 +616,18 @@ func (m *Model) clampCursor() {
 }
 
 func (m *Model) focusFirstItem() {
-	for i, r := range m.visible() {
-		if !r.IsHeader() {
-			m.cursor = i
-			return
+	rows := m.visible()
+	for _, k := range []Kind{KindBlocked, KindNeedsReview, KindRunning, KindReady, KindMerged, KindBacklog} {
+		for i, r := range rows {
+			if r.Item != nil && r.Section != nil && r.Section.Kind == k {
+				m.cursor = i
+				m.selectedIssue = r.Item.Number
+				return
+			}
 		}
 	}
 	m.cursor = 0
+	m.selectedIssue = 0
 }
 
 func (m *Model) toggleSection(s *Section) {
@@ -638,6 +660,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case loadedMsg:
 		m.loading = false
 		m.loadErr = msg.err
+		m.conflictIssue = 0
 		m.repoOpenCount = msg.repoOpenCount
 		if msg.err != nil && len(m.sections) > 0 {
 			m.addLog("Error: " + msg.err.Error())
@@ -713,6 +736,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.setStatus("Error: " + msg.err.Error())
 		}
+		if msg.number > 0 && msg.number == m.conflictIssue {
+			m.conflictIssue = 0
+		}
 		cmd := m.setStatus(msg.status)
 		if msg.refresh {
 			if m.opts.Wake != nil {
@@ -765,9 +791,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.number > 0 {
 				delete(m.pendingOps, msg.number)
 			}
+			m.conflictIssue = msg.issue.Number
 			m.detail = mergeIssue(m.detail, msg.issue)
 			m.cacheSnapshot(msg.issue.Number, previewSnapshot{issue: m.detail})
-			m.status = "Issue changed. Review before approving."
+			m.status = "Conflict: Issue updated remotely — press [R] to reload"
 			return m, nil
 		}
 		if msg.editedBody != "" {
@@ -792,14 +819,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseMsg:
 		return m.updateMouse(msg)
 	case tea.KeyMsg:
+		if keyString(msg) == "ctrl+c" {
+			return m, tea.Quit
+		}
 		if m.tooSmall() {
-			switch keyString(msg) {
-			case "q", "ctrl+c":
+			if keyString(msg) == "q" {
 				return m, tea.Quit
 			}
 			return m, nil
 		}
 		switch m.mode {
+		case modeConfirm:
+			return m.updateConfirm(msg)
 		case modeInput:
 			return m.updateInput(msg)
 		case modeDetail:
@@ -927,8 +958,12 @@ func keyString(msg tea.KeyMsg) string {
 func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := keyString(msg)
 	if m.inspectorFocus {
+		// Whitelist-only key handling while inspecting the right pane so
+		// destructive/list-mutating keys can never leak through.
 		switch key {
-		case "esc", "h":
+		case "ctrl+c":
+			return m, tea.Quit
+		case "tab", "esc", "q", "h":
 			m.inspectorFocus = false
 			return m, nil
 		case "j", "down":
@@ -943,10 +978,109 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "pgup":
 			m.scrollPreviewBy(-10)
 			return m, nil
+		case "ctrl+d":
+			m.scrollPreviewBy(5)
+			return m, nil
+		case "ctrl+u":
+			m.scrollPreviewBy(-5)
+			return m, nil
+		case "g":
+			m.previewOffset = 0
+			return m, nil
+		case "G":
+			m.previewOffset = m.maxPreviewOffset()
+			return m, nil
+		case "1":
+			m.inspectorTab = inspectorTabOverview
+			m.previewOffset = 0
+			return m, nil
+		case "2":
+			m.inspectorTab = inspectorTabDiff
+			m.previewOffset = 0
+			return m, nil
+		case "3":
+			m.inspectorTab = inspectorTabLog
+			m.previewOffset = 0
+			return m, nil
+		case "]":
+			m.inspectorTab = (m.inspectorTab + 1) % 3
+			m.previewOffset = 0
+			return m, nil
+		case "[":
+			m.inspectorTab = (m.inspectorTab + 2) % 3
+			m.previewOffset = 0
+			return m, nil
+		case "<", "-":
+			if m.isSplit() {
+				w := m.screenWidth()
+				baseLeft, _ := splitPaneWidths(w)
+				curLeft, _ := m.splitWidths(w)
+				targetLeft := max(minResizeListW, curLeft-splitResizeStep)
+				m.splitOffset = targetLeft - baseLeft
+			}
+			return m, nil
+		case ">", "+":
+			if m.isSplit() {
+				w := m.screenWidth()
+				baseLeft, _ := splitPaneWidths(w)
+				curLeft, _ := m.splitWidths(w)
+				maxLeft := (w - 1) - (minResizePreviewW + 1)
+				if maxLeft >= minResizeListW {
+					targetLeft := min(maxLeft, curLeft+splitResizeStep)
+					m.splitOffset = targetLeft - baseLeft
+				}
+			}
+			return m, nil
+		case "=":
+			if m.isSplit() {
+				m.splitOffset = 0
+			}
+			return m, nil
+		case "enter":
+			if row, ok := m.current(); ok && row.Item != nil {
+				m.detailReturnFocus = true
+				return m, m.openDetailCmd(*row.Item)
+			}
+			return m, nil
+		case "o":
+			if row, ok := m.current(); ok && row.Item != nil {
+				return m, m.openBrowserCmd(*row.Item)
+			}
+			return m, nil
+		case "p":
+			if row, ok := m.current(); ok && row.Item != nil {
+				return m.peekItem(*row.Item)
+			}
+			return m, nil
+		case "?":
+			m.helpReturnMode = modeList
+			m.mode = modeHelp
+			return m, nil
+		default:
+			if key != "" {
+				return m, m.setStatus("Disabled in inspector focus (press Esc to return to list)")
+			}
+			return m, nil
 		}
 	}
 	switch key {
-	case "q", "ctrl+c":
+	case "ctrl+c":
+		return m, tea.Quit
+	case "esc":
+		// Strict Esc Quit Ladder: root modeList (left focus) never quits.
+		return m, m.setStatus("Quit with q or Ctrl+C")
+	case "q":
+		if len(m.pendingOps) > 0 {
+			m.openConfirm(confirmState{
+				tier:    confirmTierModerate,
+				title:   "Quit while operations are in progress?",
+				details: []string{fmt.Sprintf("%d pending operation(s) may not finish cleanly.", len(m.pendingOps))},
+				onConfirm: func(*Model) tea.Cmd {
+					return tea.Quit
+				},
+			})
+			return m, nil
+		}
 		return m, tea.Quit
 	case "<", "-":
 		if m.isSplit() {
@@ -1020,17 +1154,12 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "tab":
 		if m.isSplit() {
-			if row, ok := m.current(); ok && !row.IsHeader() {
+			if row, ok := m.current(); ok && row.Item != nil {
 				m.inspectorFocus = !m.inspectorFocus
 				return m, nil
 			}
 		}
-		m.inspectorFocus = false
-		m.previewOffset = 0
-		m.expanded = !m.expanded
-		m.clampCursor()
-		m.scrollToCursor()
-		return m, m.loadPreviewForCurrent()
+		return m, nil
 	case "z":
 		m.inspectorFocus = false
 		m.previewOffset = 0
@@ -1040,6 +1169,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.loadPreviewForCurrent()
 	case "R":
 		m.previewOffset = 0
+		m.conflictIssue = 0
 		m.loading = true
 		m.status = ""
 		return m, m.loadCmd()
@@ -1057,7 +1187,21 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.logOffset = 0
 		return m, nil
 	case "m":
-		m.agentMode = nextAgentMode(m.AgentMode())
+		nextMode := nextAgentMode(m.AgentMode())
+		if nextMode == "dangerous" {
+			m.openConfirm(confirmState{
+				tier:    confirmTierModerate,
+				title:   "Switch agent mode to \"dangerous\"?",
+				details: []string{"Agents will run autonomously without interactive confirmation."},
+				onConfirm: func(m *Model) tea.Cmd {
+					m.agentMode = "dangerous"
+					m.notifyConfigChange()
+					return m.setStatus("Agent mode: dangerous")
+				},
+			})
+			return m, nil
+		}
+		m.agentMode = nextMode
 		m.notifyConfigChange()
 		return m, m.setStatus(fmt.Sprintf("Agent mode: %s", m.agentMode))
 	case "g":
@@ -1119,6 +1263,12 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if row.IsEmptySummary() {
+		if key != "" {
+			return m, m.setStatus("No item selected")
+		}
+		return m, nil
+	}
 	if row.IsHeader() {
 		switch key {
 		case "enter", " ", "space", "right", "l":
@@ -1136,42 +1286,93 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	gh := m.opts.Gh
 	switch key {
 	case "enter", "f":
+		m.detailReturnFocus = false
 		return m, m.openDetailCmd(it)
 	case "a":
 		if it.Kind == KindBlocked && m.opts.OverrideBlocked != nil {
 			if m.pendingOps[it.Number] {
 				return m, m.setStatus(fmt.Sprintf("Already processing #%d", it.Number))
 			}
-			m.pendingOps[it.Number] = true
 			number, prNum := it.Number, it.PRNumber
 			override := m.opts.OverrideBlocked
 			overrideGuardrail := m.isGuardrailBlocked(it)
-			return m, func() tea.Msg {
-				ctx := context.Background()
-				if !overrideGuardrail && gh != nil {
-					if iss, err := gh.View(ctx, number); err == nil {
-						if iss.BlockedReason == "" {
-							iss.BlockedReason = extractBlockedReason(iss.Body)
-						}
-						if isGuardrailIssue(iss) {
-							overrideGuardrail = true
-						}
+			texts := []string{it.LastError, it.PolicyReason}
+			if m.detail.Number == number {
+				texts = append(texts, m.detail.BlockedReason, m.detail.Body)
+				for _, c := range m.detailComments {
+					texts = append(texts, c.Body)
+					if !overrideGuardrail && (strings.Contains(c.Body, "--override-guardrail") ||
+						strings.Contains(strings.ToLower(c.Body), "touches protected files")) {
+						overrideGuardrail = true
 					}
-					if !overrideGuardrail {
-						if comments, err := gh.IssueComments(ctx, number); err == nil {
-							for _, c := range comments {
-								if strings.Contains(c.Body, "--override-guardrail") ||
-									strings.Contains(strings.ToLower(c.Body), "touches protected files") {
-									overrideGuardrail = true
-									break
+				}
+			}
+			files := extractProtectedFiles(texts...)
+			if m.detail.Number == number && m.detailPrDiff != "" {
+				stats, _ := parseDiffStats(m.detailPrDiff)
+				seenF := map[string]bool{}
+				for _, f := range files {
+					seenF[f] = true
+				}
+				for _, st := range stats {
+					if isProtectedPath(st.name) && !seenF[st.name] {
+						files = append(files, st.name)
+						seenF[st.name] = true
+					}
+				}
+			}
+			tier := confirmTierModerate
+			title := fmt.Sprintf("Override and merge blocked #%d?", number)
+			details := []string{fmt.Sprintf("Issue #%d (%s)", number, Sanitize(it.Title))}
+			if prNum > 0 {
+				details = append(details, fmt.Sprintf("PR #%d will be merged and the issue closed.", prNum))
+			}
+			if overrideGuardrail {
+				tier = confirmTierSevere
+				title = fmt.Sprintf("Guardrail override for #%d?", number)
+				if len(files) > 0 {
+					details = append(details, "Protected files affected:")
+				} else {
+					details = append(details, "This PR was stopped by the protected-file guardrail.")
+				}
+			}
+			m.openConfirm(confirmState{
+				tier:    tier,
+				title:   title,
+				details: details,
+				files:   files,
+				onConfirm: func(m *Model) tea.Cmd {
+					m.pendingOps[number] = true
+					curOverride := overrideGuardrail
+					return func() tea.Msg {
+						ctx := context.Background()
+						if !curOverride && gh != nil {
+							if iss, err := gh.View(ctx, number); err == nil {
+								if iss.BlockedReason == "" {
+									iss.BlockedReason = extractBlockedReason(iss.Body)
+								}
+								if isGuardrailIssue(iss) {
+									curOverride = true
+								}
+							}
+							if !curOverride {
+								if comments, err := gh.IssueComments(ctx, number); err == nil {
+									for _, c := range comments {
+										if strings.Contains(c.Body, "--override-guardrail") ||
+											strings.Contains(strings.ToLower(c.Body), "touches protected files") {
+											curOverride = true
+											break
+										}
+									}
 								}
 							}
 						}
+						status, err := override(ctx, number, prNum, curOverride)
+						return doneMsg{status: status, err: err, refresh: true, number: number}
 					}
-				}
-				status, err := override(ctx, number, prNum, overrideGuardrail)
-				return doneMsg{status: status, err: err, refresh: true, number: number}
-			}
+				},
+			})
+			return m, nil
 		}
 		if it.Kind != KindNeedsReview && it.Kind != KindBacklog {
 			return m, m.setStatus(fmt.Sprintf("#%d is not actionable with approve (a only approves needs-review or backlog issues)", it.Number))
@@ -1197,26 +1398,14 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.setStatus(fmt.Sprintf("#%d cannot be rejected (x is only for label-driven issues)", it.Number))
 		}
 		number := it.Number
+		title := it.Title
 		m.mode = modeInput
 		m.input = inputState{
 			action:       "reject",
 			targetNumber: number,
+			targetTitle:  title,
 			prompt:       fmt.Sprintf("Reject #%d — reason (empty closes without comment, Esc cancel) > ", number),
 			cursor:       0,
-			submit: func(text string) tea.Cmd {
-				return func() tea.Msg {
-					ctx := context.Background()
-					if text != "" {
-						if err := gh.IssueComment(ctx, number, text); err != nil {
-							return doneMsg{err: err, number: number}
-						}
-					}
-					if err := gh.IssueClose(ctx, number); err != nil {
-						return doneMsg{err: err, number: number}
-					}
-					return doneMsg{status: fmt.Sprintf("Rejected #%d", number), refresh: true, number: number}
-				}
-			},
 		}
 		return m, tea.ShowCursor
 	case "t":
@@ -1296,13 +1485,21 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.pendingOps[it.Number] {
 			return m, m.setStatus(fmt.Sprintf("Already processing #%d", it.Number))
 		}
-		m.pendingOps[it.Number] = true
 		number := it.Number
 		stop := m.opts.Stop
-		return m, func() tea.Msg {
-			summary, err := stop(context.Background(), number)
-			return doneMsg{status: summary, err: err, number: number, refresh: true}
-		}
+		m.openConfirm(confirmState{
+			tier:    confirmTierModerate,
+			title:   fmt.Sprintf("Stop running agent for #%d?", number),
+			details: []string{fmt.Sprintf("#%d %s", number, Sanitize(it.Title)), "This terminates the active agent process."},
+			onConfirm: func(m *Model) tea.Cmd {
+				m.pendingOps[number] = true
+				return func() tea.Msg {
+					summary, err := stop(context.Background(), number)
+					return doneMsg{status: summary, err: err, number: number, refresh: true}
+				}
+			},
+		})
+		return m, nil
 	case "n":
 		if m.opts.Say == nil {
 			return m, m.setStatus("n is not configured (no spec AI). Run `lead say --follow-up N \"one-liner\"` directly.")
@@ -1536,8 +1733,40 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		text := strings.TrimSpace(string(m.input.text))
 		submit := m.input.submit
 		targetNumber := m.input.targetNumber
+		targetTitle := m.input.targetTitle
 		action := m.input.action
 		m.input = inputState{}
+		if action == "reject" && targetNumber > 0 {
+			gh := m.opts.Gh
+			reason := text
+			reasonLine := "Reason: " + reason
+			if reason == "" {
+				reasonLine = "Reason: (none — will close without comment)"
+			}
+			m.openConfirm(confirmState{
+				tier:    confirmTierModerate,
+				title:   fmt.Sprintf("Reject and close #%d?", targetNumber),
+				details: []string{fmt.Sprintf("#%d %s", targetNumber, Sanitize(targetTitle)), reasonLine},
+				onConfirm: func(m *Model) tea.Cmd {
+					m.pendingOps[targetNumber] = true
+					m.loading = true
+					m.status = fmt.Sprintf("Rejecting #%d...", targetNumber)
+					return func() tea.Msg {
+						ctx := context.Background()
+						if reason != "" {
+							if err := gh.IssueComment(ctx, targetNumber, reason); err != nil {
+								return doneMsg{err: err, number: targetNumber}
+							}
+						}
+						if err := gh.IssueClose(ctx, targetNumber); err != nil {
+							return doneMsg{err: err, number: targetNumber}
+						}
+						return doneMsg{status: fmt.Sprintf("Rejected #%d", targetNumber), refresh: true, number: targetNumber}
+					}
+				},
+			})
+			return m, tea.HideCursor
+		}
 		if targetNumber > 0 {
 			m.pendingOps[targetNumber] = true
 			if action == "reject" {
@@ -1711,6 +1940,8 @@ func (m Model) updateDetail(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch keyString(msg) {
 	case "esc", "q", "enter":
 		m.mode = modeList
+		m.inspectorFocus = m.detailReturnFocus
+		m.detailReturnFocus = false
 		m.detailOffset = 0
 		return m, nil
 	case "ctrl+c":
@@ -1756,6 +1987,8 @@ func (m Model) View() string {
 		m.caret.clear()
 	}
 	switch m.mode {
+	case modeConfirm:
+		return m.viewConfirm()
 	case modeDetail:
 		return m.viewDetail()
 	case modeSettings:
@@ -2288,9 +2521,14 @@ func (m Model) footerTokens() []string {
 		return []string{"[↑/↓] Scroll", "[PgUp/PgDn] Page", "[o] Browser", "[?] Help", "[Esc] Back"}
 	case modeLog:
 		return []string{"[↑/↓] Scroll", "[?] Help", "[Esc/q/L] Back"}
+	case modeConfirm:
+		return []string{"[y] Confirm", "[N/Esc] Cancel"}
 	case modeList:
+		if m.inspectorFocus {
+			return []string{"[Esc] Back to list", "[1/2/3] Tab", "[j/k] Scroll", "[Enter] Expand", "[?] Help"}
+		}
 		row, ok := m.current()
-		if !ok {
+		if !ok || row.IsEmptySummary() {
 			return []string{"[s] New", "[m] Mode: " + m.AgentMode(), "[g] Agent: " + m.Agent(), "[,] Settings", "[?] Help", "[q] Quit"}
 		}
 		var tokens []string
@@ -2305,13 +2543,13 @@ func (m Model) footerTokens() []string {
 			case KindNeedsReview, KindBacklog:
 				tokens = []string{"[Enter] Open", "[a] Approve", "[t] Reply"}
 			case KindBlocked:
-				tokens = []string{"[Enter] Open", "[t] Reply", "[p] Peek"}
+				tokens = []string{"[Enter] Open", "[a] Override", "[t] Reply", "[p] Peek"}
 			case KindReady:
 				tokens = []string{"[Enter] Open", "[x] Reject", "[t] Reply", "[o] Browser"}
 			case KindMerged:
 				tokens = []string{"[Enter] Open", "[n] Report bug", "[c] Mark seen"}
 			case KindRunning:
-				tokens = []string{"[Enter] Open", "[p] Peek", "[o] Browser"}
+				tokens = []string{"[Enter] Open", "[d] Stop", "[p] Peek", "[o] Browser"}
 			}
 		}
 		tokens = append(tokens, "[m] Mode: "+m.AgentMode(), "[g] Agent: "+m.Agent(), "[,] Settings", "[?] Help", "[q] Quit")
@@ -2419,19 +2657,20 @@ func (m Model) viewHelp() string {
 		m.rule(),
 		"Move",
 		"  [j/k] or [↑/↓]    Move up/down (or scroll inspector when focused)",
-		"  [Tab]             Focus inspector pane in split view (z/Tab toggles all sections)",
+		"  [Tab]             Focus inspector pane in split view only",
+		"  [z]               Toggle all sections expanded/collapsed",
 		"  [1/2/3] or [[/]]  Switch inspector tab (1:Overview, 2:Diff, 3:Log)",
 		"  [</>] or [-/+]    Resize split panes ([=] reset to 50:50)",
 		"  [J/K]             Scroll preview pane down/up",
 		"  [Enter/space/→/l] Toggle section or open selected issue",
 		"",
 		"Issue actions",
-		"  [a] Approve           needs-review/backlog, or finish blocked (guardrail override only when guardrail-stopped)",
+		"  [a] Approve           needs-review/backlog, or confirm blocked/guardrail override",
 		"  [e] Edit then approve needs-review issues only",
 		"  [t] Reply / comment   any issue",
-		"  [x] Reject / close    any issue with optional reason",
+		"  [x] Reject / close    any issue (reason + [y/N] confirm)",
 		"  [p] Peek agent log    running or blocked agents only",
-		"  [d] Stop agent        running agents only",
+		"  [d] Stop agent        running agents only ([y/N] confirm)",
 		"  [o] Open in browser   any issue",
 		"  [c] Mark as seen      merged issues only",
 		"  [n] Report bug         merged issues only",
@@ -2440,12 +2679,14 @@ func (m Model) viewHelp() string {
 		"  [s] New issue (direct create, or !one-liner for AI spec)",
 		"  [L] Event log history (latest event also shows in the bottom ticker)",
 		"  [,] Settings (configure agent, mode, issue creation)",
-		"  [m] Toggle agent mode (batch/dangerous/interactive)",
+		"  [m] Toggle agent mode (batch/dangerous/interactive; dangerous requires confirm)",
 		"  [g] Toggle agent (agy/claude/codex/devin/opencode/gemini)",
 		"  [r] Open AGENTS.md",
 		"  [R] Reload inbox",
 		"  [?] Toggle this help",
-		"  [q] Quit inbox",
+		"  [Esc] Step back (never quits root list)",
+		"  [q] Return from inspector/overlay, or quit from root list",
+		"  [Ctrl+C] Quit immediately",
 		"",
 		"Detail (full-screen)",
 		"  [j/k] or [↑/↓]  Scroll",

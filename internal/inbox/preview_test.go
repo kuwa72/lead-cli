@@ -16,12 +16,24 @@ import (
 	"github.com/kuwa72/lead-cli/internal/testutil"
 )
 
+func moveToIssue(t *testing.T, m Model, kind Kind, number int) Model {
+	t.Helper()
+	idx := m.rowIndex(kind, number)
+	if idx == 0 {
+		t.Fatalf("issue #%d in %v not found in visible rows", number, kind)
+	}
+	m.cursor = idx
+	m.previewOffset = 0
+	m, _ = Drain(m, m.loadPreviewForCurrent())
+	return m
+}
+
 func TestPreview_LoadsIssueAfterCursorMove(t *testing.T) {
 	gh, _, m := newFixture(t)
 	m.width = 120
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "second body", State: "OPEN"}
-	m = press(t, m, "j")
+	m = moveToIssue(t, m, KindNeedsReview, 8)
 	if !containsInt(gh.ViewCalls, 8) {
 		t.Fatalf("preview should fetch issue #8, got ViewCalls=%v", gh.ViewCalls)
 	}
@@ -45,7 +57,7 @@ func TestPreview_StaleResponseIsDiscarded(t *testing.T) {
 	m.width = 120
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "second body", State: "OPEN"}
-	m = press(t, m, "j")
+	m = moveToIssue(t, m, KindNeedsReview, 8)
 	if m.detail.Number != 8 {
 		t.Fatalf("cursor should be on #8, got %d", m.detail.Number)
 	}
@@ -63,7 +75,7 @@ func TestReload_PreservesSelectionByIssueNumber(t *testing.T) {
 	m.width = 120
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "second body", State: "OPEN"}
-	m = press(t, m, "j") // select #8
+	m = moveToIssue(t, m, KindNeedsReview, 8)
 	m = press(t, m, "R")
 	row, ok := m.current()
 	if !ok || row.IsHeader() || row.Item.Number != 8 {
@@ -76,7 +88,7 @@ func TestReload_FallbackWhenIssueDisappears(t *testing.T) {
 	m.width = 120
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "second body", State: "OPEN"}
-	m = press(t, m, "j") // select #8
+	m = moveToIssue(t, m, KindNeedsReview, 8)
 	// Simulate #8 disappearing on reload.
 	gh.Labeled[LabelNeedsReview] = []ports.IssueSummary{{Number: 7, Title: "spec: add warning"}}
 	m = press(t, m, "R")
@@ -90,7 +102,7 @@ func TestPreview_HeaderSelectionClearsPreviewAndBlocksActions(t *testing.T) {
 	gh, _, m := newFixture(t)
 	m.width = 120
 	m.height = 30
-	m = press(t, m, "k") // move to review header
+	m = press(t, m, "k") // move to blocked header
 	if m.detail.Number != 0 {
 		t.Errorf("header selection should clear preview, got detail=%+v", m.detail)
 	}
@@ -106,7 +118,7 @@ func TestPreview_LoadingAndErrorFeedback(t *testing.T) {
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "second body", State: "OPEN"}
 	gh.ViewErr = errors.New("gh view failed")
-	m = press(t, m, "j")
+	m = moveToIssue(t, m, KindNeedsReview, 8)
 	v := m.View()
 	if !strings.Contains(v, "Unable to load #8") {
 		t.Errorf("preview error should be visible, got:\n%s", v)
@@ -121,7 +133,7 @@ func TestPreview_PartialDetailFailureShowsPRUnavailable(t *testing.T) {
 	m.width = 120
 	m.height = 30
 	gh.PrBodyErr = errors.New("pr unavailable")
-	m = press(t, m, "j", "j", "j") // move to blocked #9
+	m = moveToIssue(t, m, KindBlocked, 9)
 	v := m.View()
 	if !strings.Contains(v, "PR details unavailable") {
 		t.Errorf("preview should report PR details unavailable, got:\n%s", v)
@@ -136,14 +148,14 @@ func TestApprove_HoldsWhenIssueBodyChanged(t *testing.T) {
 	m.width = 120
 	m.height = 30
 	// Load the initial #7 preview first, then simulate the issue changing on GitHub.
-	m = press(t, m, "k", "j")
+	m = moveToIssue(t, m, KindNeedsReview, 7)
 	gh.Issues[7] = ports.Issue{Number: 7, Title: "spec: add warning", Body: "changed body", State: "OPEN"}
 	m = press(t, m, "a")
 	if len(gh.AddedLabels) != 0 || len(gh.RemovedLabels) != 0 {
 		t.Fatalf("approval should be held when issue changed: added=%+v removed=%+v", gh.AddedLabels, gh.RemovedLabels)
 	}
-	if !strings.Contains(m.View(), "Issue changed") {
-		t.Errorf("status should warn that issue changed, got:\n%s", m.View())
+	if !strings.Contains(m.View(), "Conflict:") {
+		t.Errorf("status/banner should warn of conflict, got:\n%s", m.View())
 	}
 	// After the warning, the model's detail should now reflect the latest body.
 	if !strings.Contains(m.detail.Body, "changed body") {
@@ -192,10 +204,10 @@ func TestPreview_CacheHit(t *testing.T) {
 	m.width = 120
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: "second body", State: "OPEN"}
-	m = press(t, m, "j") // load #8
+	m = moveToIssue(t, m, KindNeedsReview, 8) // load #8
 	viewCalls := len(gh.ViewCalls)
-	m = press(t, m, "k") // back to #7
-	m = press(t, m, "j") // back to #8
+	m = moveToIssue(t, m, KindNeedsReview, 7) // back to #7
+	m = moveToIssue(t, m, KindNeedsReview, 8) // back to #8
 	// A refresh may still be issued, but the body should be available immediately.
 	if !strings.Contains(m.View(), "second body") {
 		t.Errorf("cached preview should show #8 body immediately, got:\n%s", m.View())
@@ -234,10 +246,9 @@ func TestPreview_KindRunningLoadsAndDisplaysAgentLog(t *testing.T) {
 	m, _ = Drain(m, m.loadCmd())
 	m = press(t, m, "z") // expand all sections
 
-	idx := m.rowIndex(KindRunning, 70)
-	for m.cursor < idx {
-		m = press(t, m, "j")
-	}
+	m = moveToIssue(t, m, KindRunning, 70)
+	// Live output lives on tab 3:Log in UX v2.
+	m = press(t, m, "3")
 
 	row, ok := m.current()
 	if !ok || row.IsHeader() || row.Item.Number != 70 {
@@ -276,10 +287,8 @@ func TestPreview_KindRunningHandlesEmptyOrMissingLog(t *testing.T) {
 
 	m, _ = Drain(m, m.loadCmd())
 	m = press(t, m, "z")
-	idx := m.rowIndex(KindRunning, 71)
-	for m.cursor < idx {
-		m = press(t, m, "j")
-	}
+	m = moveToIssue(t, m, KindRunning, 71)
+	m = press(t, m, "3")
 
 	v := m.View()
 	if !strings.Contains(v, "Agent Live Output") {
@@ -315,16 +324,22 @@ func TestPreview_NeedsReview_ShowsFilesAndDiff(t *testing.T) {
 	}
 
 	m, _ = Drain(m, m.loadCmd())
+	m = moveToIssue(t, m, KindNeedsReview, 7)
 
+	// Overview shows file summary and hint, NOT raw diff.
+	ov := m.View()
+	if !strings.Contains(ov, "Changed files") || !strings.Contains(ov, "pkg/foo.go") {
+		t.Errorf("overview should contain changed file summary, got:\n%s", ov)
+	}
+	if strings.Contains(ov, "+newly added code line") {
+		t.Errorf("overview must not dump raw diff lines, got:\n%s", ov)
+	}
+
+	// Tab 2:Diff shows raw diff lines.
+	m = press(t, m, "2")
 	v := m.View()
-	if !strings.Contains(v, "Changed files") {
-		t.Errorf("preview should contain 'Changed files', got:\n%s", v)
-	}
-	if !strings.Contains(v, "pkg/foo.go") {
-		t.Errorf("preview should contain 'pkg/foo.go', got:\n%s", v)
-	}
 	if !strings.Contains(v, "+newly added code line") {
-		t.Errorf("preview should contain '+newly added code line', got:\n%s", v)
+		t.Errorf("2:Diff should contain '+newly added code line', got:\n%s", v)
 	}
 }
 
@@ -351,6 +366,8 @@ func TestPreview_ScrollWithShiftJK(t *testing.T) {
 	}
 
 	m, _ = Drain(m, m.loadCmd())
+	m = moveToIssue(t, m, KindNeedsReview, 7)
+	m = press(t, m, "2")
 
 	initialView := m.View()
 	if !strings.Contains(initialView, "+line number B") {
@@ -375,7 +392,7 @@ func TestPreview_ScrollHintWhenContentOverflows(t *testing.T) {
 	m.width = 120
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: strings.Repeat("line\n", 60), State: "OPEN"}
-	m = press(t, m, "j")
+	m = moveToIssue(t, m, KindNeedsReview, 8)
 	m.status = "" // headless fixtures keep the load status; show the default hint
 
 	if v := m.View(); !strings.Contains(v, "J/K") {
@@ -383,7 +400,8 @@ func TestPreview_ScrollHintWhenContentOverflows(t *testing.T) {
 	}
 
 	// A body that fits the pane must not advertise scrolling.
-	m = press(t, m, "k")
+	m = moveToIssue(t, m, KindNeedsReview, 7)
+	m.status = ""
 	if v := m.View(); strings.Contains(v, "J/K") {
 		t.Errorf("short preview should not advertise scrolling, got:\n%s", v)
 	}
@@ -394,7 +412,7 @@ func TestPreview_ScrollPositionIndicator(t *testing.T) {
 	m.width = 120
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: strings.Repeat("line\n", 60), State: "OPEN"}
-	m = press(t, m, "j")
+	m = moveToIssue(t, m, KindNeedsReview, 8)
 	m = press(t, m, "J", "J", "J")
 
 	if v := m.View(); !strings.Contains(v, "↑ 3") {
@@ -447,6 +465,7 @@ func TestDetail_NeedsReview_ShowsDiff(t *testing.T) {
 	}
 
 	m, _ = Drain(m, m.loadCmd())
+	m = moveToIssue(t, m, KindNeedsReview, 7)
 	// Enter opens full detail view.
 	m = press(t, m, "enter")
 	if m.mode != modeDetail {
@@ -512,7 +531,7 @@ func TestPreview_WrapsLongBodyLines(t *testing.T) {
 	m.height = 30
 	body := "BODYSTART " + strings.Repeat("日本語の長い本文です。", 12) + "BODYEND"
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: body, State: "OPEN"}
-	m = press(t, m, "j") // load #8 preview
+	m = moveToIssue(t, m, KindNeedsReview, 8) // load #8 preview
 
 	_, rightW := splitPaneWidths(m.width)
 	contentW := rightW - 1
@@ -542,6 +561,7 @@ func TestDetail_WrapsLongBodyLines(t *testing.T) {
 	m.height = 60 // tall enough to inspect every wrapped line at once
 	body := "BODYSTART " + strings.Repeat("日本語の長い本文です。", 100) + "本文の終端"
 	gh.Issues[7] = ports.Issue{Number: 7, Title: "spec: add warning", Body: body, State: "OPEN"}
+	m = moveToIssue(t, m, KindNeedsReview, 7)
 	m = press(t, m, "enter")
 	if m.mode != modeDetail {
 		t.Fatalf("expected modeDetail, got %v", m.mode)
@@ -648,7 +668,7 @@ func TestInspector_SubTabsSwitchBetweenOverviewDiffAndLog(t *testing.T) {
 
 	m, _ = Drain(m, m.loadCmd())
 	// Trigger preview load for #7
-	m = press(t, m, "j", "k")
+	m = moveToIssue(t, m, KindNeedsReview, 7)
 
 	// Default is tab 1 (Overview)
 	if !strings.Contains(m.previewHeader(), "[1:Overview]") {
@@ -698,7 +718,7 @@ func TestInspector_FocusToggleAndScroll(t *testing.T) {
 	m.height = 30
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: strings.Repeat("line\n", 60), State: "OPEN"}
 
-	m = press(t, m, "j") // move list cursor to #8
+	m = moveToIssue(t, m, KindNeedsReview, 8)
 	startCursor := m.cursor
 
 	// Press Tab in split mode to focus the Inspector pane
@@ -720,10 +740,10 @@ func TestInspector_FocusToggleAndScroll(t *testing.T) {
 		t.Errorf("k in inspectorFocus should decrement previewOffset to 1, got %d", m.previewOffset)
 	}
 
-	// Action keys (like 'a') still act on the selected issue while inspector is focused
+	// Action keys (like 'a') are isolated while inspector is focused (UX v2 whitelist).
 	m = press(t, m, "a")
-	if len(gh.AddedLabels) == 0 {
-		t.Errorf("pressing 'a' while inspector is focused should still approve the selected issue")
+	if len(gh.AddedLabels) != 0 {
+		t.Errorf("pressing 'a' while inspector is focused must not approve the selected issue")
 	}
 
 	// Pressing Esc exits inspectorFocus back to the list pane
@@ -739,7 +759,7 @@ func TestPreview_WrapsLongIssueTitle(t *testing.T) {
 	m.height = 30
 	longTitle := "TITLESTART refactor(inbox): TUIの情報設計・2ペインフォーカス・インスペクタサブタブ・セマンティック配色の刷新 TITLEEND"
 	gh.Issues[8] = ports.Issue{Number: 8, Title: longTitle, Body: "short body", State: "OPEN"}
-	m = press(t, m, "j")
+	m = moveToIssue(t, m, KindNeedsReview, 8)
 
 	lines := splitPreviewPane(m)
 	// Skip the header row (index 0)
@@ -772,7 +792,7 @@ func TestPreview_ScrollsByVisualWrappedLinesAndReachesTail(t *testing.T) {
 	// Single long paragraph that wraps into ~25 visual lines (only 1 logical line!)
 	longParagraph := "PARASTART " + strings.Repeat("これは1つの長い段落であり折り返し後に複数行になります。", 18) + " 段落の末尾END"
 	gh.Issues[8] = ports.Issue{Number: 8, Title: "spec: second", Body: longParagraph, State: "OPEN"}
-	m = press(t, m, "j")
+	m = moveToIssue(t, m, KindNeedsReview, 8)
 	m.status = ""
 
 	if !m.previewOverflows() {
@@ -834,10 +854,8 @@ func TestPreview_RunningLongLogLinesKeepLatestTailVisible(t *testing.T) {
 
 	m, _ = Drain(m, m.loadCmd())
 	m = press(t, m, "z")
-	idx := m.rowIndex(KindRunning, 75)
-	for m.cursor < idx {
-		m = press(t, m, "j")
-	}
+	m = moveToIssue(t, m, KindRunning, 75)
+	m = press(t, m, "3")
 
 	v := m.View()
 	if !strings.Contains(v, "Agent Live Output") {
@@ -883,7 +901,7 @@ func TestInspectorOverview_ShowsEvidenceAndReviewSummary(t *testing.T) {
 	}
 
 	m, _ = Drain(m, m.loadCmd())
-	m = press(t, m, "j", "k")
+	m = moveToIssue(t, m, KindNeedsReview, 7)
 
 	v := m.View()
 	for _, want := range []string{
@@ -990,10 +1008,7 @@ func TestInspectorOverview_RunningShowsActivitySummary(t *testing.T) {
 
 	m, _ = Drain(m, m.loadCmd())
 	m = press(t, m, "z")
-	idx := m.rowIndex(KindRunning, 72)
-	for m.cursor < idx {
-		m = press(t, m, "j")
-	}
+	m = moveToIssue(t, m, KindRunning, 72)
 
 	v := m.View()
 	for _, want := range []string{
@@ -1002,11 +1017,13 @@ func TestInspectorOverview_RunningShowsActivitySummary(t *testing.T) {
 		"Attempts: 1",
 		"tools=1",
 		"last=Edit",
-		"Agent Live Output",
 	} {
 		if !strings.Contains(v, want) {
 			t.Errorf("Running Overview missing %q:\n%s", want, v)
 		}
+	}
+	if strings.Contains(v, "Agent Live Output") {
+		t.Errorf("Running Overview must not dump Agent Live Output:\n%s", v)
 	}
 }
 

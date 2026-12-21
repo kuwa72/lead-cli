@@ -28,14 +28,14 @@ const (
 // Kind identifies one inbox section.
 type Kind int
 
-// Sections in display order: human work first (RFC §5.1). Ready shows the
-// dispatch queue (issue #212).
+// Sections in display order: WIP resolution first (docs/rfc-inbox-ux-v2.md §2.4).
+// Ready shows the dispatch queue (issue #212).
 const (
-	KindNeedsReview Kind = iota
-	KindBlocked
+	KindBlocked Kind = iota
+	KindNeedsReview
+	KindRunning
 	KindReady
 	KindMerged
-	KindRunning
 	KindBacklog
 )
 
@@ -257,7 +257,7 @@ func Build(needsReview, blocked []ports.IssueSummary, merged []ports.MergedIssue
 		}))
 	}
 
-	return []Section{review, stuck, readySection, mergedSection, running, backlogSection}
+	return []Section{stuck, review, running, readySection, mergedSection, backlogSection}
 }
 
 func firstPRNumber(prs []state.PRRef) int {
